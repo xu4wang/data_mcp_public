@@ -15,7 +15,7 @@
     "test:operation-components": "node scripts/test-operation-components.mjs",
     "build:native-guard": "node scripts/build-native-guard.mjs",
     "build:user-library": "node scripts/build-user-library.mjs",
-    "test:claude": "node ./scripts/test-claude-protocol.mjs && node ./scripts/test-claude-cli.mjs && node ./scripts/test-claude-lifecycle.mjs"
+    "test:claude": "node ./scripts/test-claude-protocol.mjs && node ./scripts/test-claude-cli.mjs && node ./scripts/test-claude-lifecycle.mjs && node ./scripts/test-claude-python-path.mjs"
   },
   "devDependencies": {
     "esbuild": "^0.28.0"

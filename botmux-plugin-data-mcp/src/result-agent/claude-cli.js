@@ -1,10 +1,11 @@
 import { existsSync } from 'node:fs';
 import { createInterface } from 'node:readline';
+import { delimiter, dirname, isAbsolute } from 'node:path';
 import { claudeSandbox } from './claude-sandbox.js';
 
 const BUILTIN_TOOLS = ['Bash', 'Read', 'Write', 'Edit', 'Glob', 'Grep'];
 
-export function claudeLaunch({ binary, env, root, inputPath, readonlyRoots, port, model, instructions, taskId, hostTool, maxTokens, maxAttempts, contextLimitTokens }) {
+export function claudeLaunch({ binary, env, root, inputPath, readonlyRoots, port, model, instructions, taskId, hostTool, maxTokens, maxAttempts, contextLimitTokens, python }) {
   // A machine policy may add hooks, credentials or tools. Do not silently
   // override it or claim this task-private profile enforces those requirements.
   if (['/etc/claude-code/managed-settings.json', '/Library/Application Support/ClaudeCode/managed-settings.json'].some(existsSync)) {
@@ -27,7 +28,17 @@ export function claudeLaunch({ binary, env, root, inputPath, readonlyRoots, port
     ...(Number.isSafeInteger(contextLimitTokens) && contextLimitTokens > 0 ? { CLAUDE_CODE_MAX_CONTEXT_TOKENS: String(contextLimitTokens) } : {}),
     ...(maxTokens ? { CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(maxTokens) } : {}),
   };
-  return claudeSandbox({ binary, args, env: isolated, root, inputPath, readonlyRoots, port });
+  const launch = claudeSandbox({ binary, args, env: isolated, root, inputPath, readonlyRoots, port });
+  if (typeof python === 'string' && isAbsolute(python)) {
+    // Preserve the configured venv entry rather than realpath'ing its Python
+    // symlink to the base interpreter: venv discovery depends on this path.
+    // Resolve the CLI before this change, so Python selection cannot silently
+    // change which Claude binary the host selected. No filesystem grant added.
+    const pythonDirectory = dirname(python);
+    launch.env.PATH = [pythonDirectory, ...(env.PATH || '/usr/bin:/bin').split(delimiter)
+      .filter(path => path !== pythonDirectory)].join(delimiter);
+  }
+  return launch;
 }
 
 /** Only protocol/lifecycle handling differs; input, analysis instructions,

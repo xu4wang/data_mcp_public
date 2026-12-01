@@ -296,6 +296,7 @@ async function runNativeResultTaskImpl(options,lifetime) {
     const launch = cliKind === 'claude' ? claudeLaunch({ binary: options.runtimeConfig.value('DATA_MCP_RESULT_CLI_BIN') || 'claude',
       env: childEnv, root, inputPath, readonlyRoots: dependencyRoots ? JSON.parse(dependencyRoots).map(path => realpathSync(path)) : [],
       port: server.address().port, model: config.model,
+      python: options.runtimeConfig.value('DATA_MCP_RESULT_CLI_PYTHON'),
       instructions: RESULT_TASK_INSTRUCTIONS, taskId, hostTool: !!hostToolDefinition, maxTokens: config.maxTokens,
       maxAttempts: config.maxAttempts, contextLimitTokens: config.contextLimitTokens })
       : { binary: options.runtimeConfig.value('DATA_MCP_RESULT_CLI_BIN') || 'codex', args, env: { ...childEnv, CODEX_HOME: codexHome } };
