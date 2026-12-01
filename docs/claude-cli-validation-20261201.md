@@ -32,6 +32,12 @@ bun "$BOTMUX_SOURCE/scripts/fenced-run.ts" -- npm test
 bun "$BOTMUX_SOURCE/scripts/fenced-run.ts" -- npm run test:claude
 ```
 
+真实 CLI 测试通过 `DATA_MCP_RESULT_CLI_PYTHON` 显式配置 Python，与生产执行器保持一致。
+默认在宿主解析 `python3` 的 `sys.executable`，避开 macOS 系统转发壳；可用
+`CLAUDE_TEST_PYTHON=/absolute/venv/bin/python3` 选择已有结果 venv，保留该入口及其 venv 身份。
+测试配置只读放行所选 Python 的运行目录；非标准依赖仍用 `CLAUDE_TEST_READONLY_ROOTS` 显式提供。
+无需把 venv 的 bin 提前加进宿主 PATH；生命周期测试也使用同一配置，Python PATH 专项保留未配置时失败的对照。
+
 - `npm test`：构建、manifest/产物校验及默认完整回归通过，包含新增 Claude 协议测试。
 - `npm run test:claude`：真实 Bash、PNG Read 与图片传输、正文文件/附件快照、受控 HTTP MCP 单次执行、真实结果 worker IPC 与容量预检、假时钟绝对截止、人工取消、重试限制、畸形/重复工具批次零执行均通过。
 - 原 Codex `test-native-cli.mjs`、`test-native-parent-cleanup.mjs`、配置显式测试变量后的 `test-native-profile.mjs` 通过。
