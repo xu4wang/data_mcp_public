@@ -1,0 +1,252 @@
+import { randomUUID } from 'node:crypto';
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+import { pinnedModelLookup, resolvePrivateModelAddress } from '../mcp/private-network.js';
+import { providerFailureDiagnostic } from './model-input.js';
+
+const invalid = () => new Error('result_agent_claude_provider_invalid');
+const MAX_BYTES = 5 * 1024 * 1024;
+
+function parts(value) {
+  if (typeof value === 'string') return [{ type: 'text', text: value }];
+  if (!Array.isArray(value)) throw invalid();
+  return value.map(part => {
+    if (part?.type === 'text' && typeof part.text === 'string') return { type: 'text', text: part.text };
+    // Never let a model-supplied remote image URL create another egress path.
+    if (part?.type === 'image' && part.source?.type === 'base64'
+      && /^image\/(png|jpeg|gif|webp)$/.test(part.source.media_type)
+      && typeof part.source.data === 'string' && /^[A-Za-z0-9+/]*={0,2}$/.test(part.source.data)) {
+      return { type: 'image_url', image_url: { url: `data:${part.source.media_type};base64,${part.source.data}` } };
+    }
+    throw invalid();
+  });
+}
+
+/** Convert only the generic inference protocol. Business values, tool schemas,
+ * images and tool output remain task data; this is not a product workflow. */
+export function claudeChatRequest(payload, config) {
+  if (!payload || payload.model !== config.model || payload.stream !== true || !Array.isArray(payload.messages)) throw invalid();
+  const messages = [];
+  if (payload.system) {
+    const system = parts(payload.system);
+    if (system.some(part => part.type !== 'text')) throw invalid();
+    messages.push({ role: 'system', content: system.map(part => part.text).join('\n') });
+  }
+  let expectedTools = new Set(), deferred = [];
+  const flushDeferred = () => { if (!expectedTools.size) { messages.push(...deferred); deferred = []; } };
+  for (const message of payload.messages) {
+    if (!['user', 'assistant', 'system'].includes(message?.role)) throw invalid();
+    const content = typeof message.content === 'string' ? [{ type: 'text', text: message.content }] : message.content;
+    if (!Array.isArray(content)) throw invalid();
+    let normal = [];
+    const calls = [];
+    const flush = () => {
+      if (normal.length) {
+        const target = expectedTools.size || deferred.length ? deferred : messages;
+        target.push({ role: message.role, content: normal }); normal = [];
+      }
+    };
+    for (const block of content) {
+      if (block?.type === 'tool_use' && message.role === 'assistant'
+        && typeof block.id === 'string' && typeof block.name === 'string' && block.input && typeof block.input === 'object') {
+        calls.push({ id: block.id, type: 'function', function: { name: block.name, arguments: JSON.stringify(block.input) } });
+      } else if (block?.type === 'tool_result' && message.role === 'user' && typeof block.tool_use_id === 'string') {
+        flush();
+        if (!expectedTools.delete(block.tool_use_id)) throw invalid();
+        const result = parts(block.content ?? '');
+        messages.push({ role: 'tool', tool_call_id: block.tool_use_id,
+          content: (block.is_error ? 'Tool execution failed:\n' : '') + result.filter(part => part.type === 'text').map(part => part.text).join('\n') });
+        const images = result.filter(part => part.type === 'image_url');
+        if (images.length) deferred.push({ role: 'user', content: images });
+      } else if (block?.type === 'thinking' || block?.type === 'redacted_thinking') {
+        // Anthropic-only opaque reasoning metadata is not an authored answer
+        // or tool result, and must not be replayed as user instructions.
+      } else normal.push(...parts([block]));
+    }
+    if (calls.length) {
+      if (expectedTools.size) throw invalid();
+      flushDeferred();
+      expectedTools = new Set(calls.map(call => call.id));
+      if (expectedTools.size !== calls.length) throw invalid();
+      messages.push({ role: 'assistant', content: normal.length ? normal : null, tool_calls: calls });
+    }
+    else flush();
+    flushDeferred();
+  }
+  if (expectedTools.size) throw invalid();
+  const tools = payload.tools?.map(tool => {
+    if (!tool || typeof tool.name !== 'string' || !tool.input_schema || tool.type && tool.type !== 'custom') throw invalid();
+    return { type: 'function', function: { name: tool.name, description: tool.description ?? '', parameters: tool.input_schema } };
+  });
+  if (!Number.isSafeInteger(payload.max_tokens) || payload.max_tokens < 1) throw invalid();
+  const request = { model: config.model, stream: true, stream_options: { include_usage: true }, messages,
+    max_tokens: Math.min(payload.max_tokens, config.maxTokens ?? payload.max_tokens, config.tokenCap ?? payload.max_tokens),
+    ...(tools?.length ? { tools } : {}),
+    ...(config.temperature === undefined ? {} : { temperature: config.temperature }),
+    ...(config.enableThinking === undefined ? {} : { chat_template_kwargs: { enable_thinking: config.enableThinking } }),
+  };
+  if (payload.stop_sequences !== undefined) request.stop = payload.stop_sequences;
+  if (payload.tool_choice) {
+    const choice = payload.tool_choice;
+    request.tool_choice = choice.type === 'auto' ? 'auto' : choice.type === 'any' ? 'required'
+      : choice.type === 'none' ? 'none' : choice.type === 'tool' && typeof choice.name === 'string'
+        ? { type: 'function', function: { name: choice.name } } : (() => { throw invalid(); })();
+  }
+  return request;
+}
+
+function imagePayload(request) {
+  // Reuse the existing image telemetry without exporting any image contents.
+  return { input: request.messages.map(message => ({ role: message.role,
+    content: Array.isArray(message.content) ? message.content.map(part => part.type === 'image_url'
+      ? { type: 'input_image', image_url: part.image_url.url } : { type: 'input_text', text: part.text }) : [] })) };
+}
+
+/** OpenAI SSE -> Anthropic SSE. Text streams immediately; tool argument chunks
+ * are bounded and reassembled before closing the message. A truncated stream
+ * never fabricates message_stop or a successful CLI result. */
+export function claudeMessageStream({ model, emit, onFirstContent = () => {} }) {
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let buffer = '', bytes = 0, started = false, finished = false, textStarted = false, index = 0, finishReason;
+  let inputTokens = 0, outputTokens = 0;
+  const calls = new Map();
+  const send = (type, value = {}) => emit(type, { type, ...value });
+  const begin = () => {
+    if (started) return;
+    started = true;
+    send('message_start', { message: { id: `msg_${randomUUID()}`, type: 'message', role: 'assistant', model,
+      content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } } });
+  };
+  const data = value => {
+    if (finished) throw invalid();
+    if (value === '[DONE]') { finished = true; return; }
+    const chunk = JSON.parse(value);
+    if (chunk.error) throw invalid();
+    if (chunk.usage) {
+      if (Number.isSafeInteger(chunk.usage.prompt_tokens) && chunk.usage.prompt_tokens >= 0) inputTokens = chunk.usage.prompt_tokens;
+      if (Number.isSafeInteger(chunk.usage.completion_tokens) && chunk.usage.completion_tokens >= 0) outputTokens = chunk.usage.completion_tokens;
+    }
+    if (!Array.isArray(chunk.choices) || chunk.choices.length > 1) throw invalid();
+    const choice = chunk.choices[0];
+    if (!choice) return;
+    if (finishReason) throw invalid();
+    if (choice.index !== undefined && choice.index !== 0) throw invalid();
+    const delta = choice.delta ?? {};
+    if (delta.content) {
+      if (typeof delta.content !== 'string') throw invalid();
+      begin();
+      if (!textStarted) { textStarted = true; send('content_block_start', { index, content_block: { type: 'text', text: '' } }); }
+      onFirstContent(); send('content_block_delta', { index, delta: { type: 'text_delta', text: delta.content } });
+    }
+    for (const call of delta.tool_calls ?? []) {
+      if (!Number.isSafeInteger(call.index) || call.index < 0 || call.index > 127) throw invalid();
+      if (call.type !== undefined && call.type !== 'function'
+        || call.id !== undefined && typeof call.id !== 'string'
+        || call.function?.name !== undefined && typeof call.function.name !== 'string'
+        || call.function?.arguments !== undefined && typeof call.function.arguments !== 'string') throw invalid();
+      let item = calls.get(call.index);
+      if (!item) { item = { id: '', name: '', arguments: '' }; calls.set(call.index, item); }
+      if (call.id) item.id += call.id;
+      if (call.function?.name) item.name += call.function.name;
+      if (call.function?.arguments) item.arguments += call.function.arguments;
+    }
+    if (choice.finish_reason) {
+      if (finishReason || !['stop', 'tool_calls', 'length'].includes(choice.finish_reason)) throw invalid();
+      finishReason = choice.finish_reason;
+    }
+  };
+  const drain = () => {
+    let delimiter;
+    while ((delimiter = /\r?\n\r?\n/.exec(buffer))) {
+      const event = buffer.slice(0, delimiter.index); buffer = buffer.slice(delimiter.index + delimiter[0].length);
+      const value = event.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n');
+      if (value) data(value);
+    }
+  };
+  return {
+    push(chunk) {
+      bytes += chunk.length; if (bytes > MAX_BYTES) throw invalid();
+      buffer += decoder.decode(chunk, { stream: true }); drain();
+    },
+    finish() {
+      buffer += decoder.decode(); drain();
+      if (buffer.trim() || !finished || !finishReason || calls.size && finishReason !== 'tool_calls' || !calls.size && finishReason === 'tool_calls') throw invalid();
+      // Validate the ENTIRE batch before emitting any executable tool block.
+      // A valid first write followed by malformed arguments must not become a
+      // partial authorization followed by a CLI inference retry.
+      const verified = [], ids = new Set();
+      for (const [, call] of [...calls].sort(([a], [b]) => a - b)) {
+        if (!call.id || !call.name || ids.has(call.id)) throw invalid();
+        ids.add(call.id);
+        const input = JSON.parse(call.arguments || '{}');
+        if (!input || typeof input !== 'object' || Array.isArray(input)) throw invalid();
+        verified.push(call);
+      }
+      begin();
+      if (textStarted) { send('content_block_stop', { index }); index++; }
+      for (const call of verified) {
+        onFirstContent();
+        send('content_block_start', { index, content_block: { type: 'tool_use', id: call.id, name: call.name, input: {} } });
+        send('content_block_delta', { index, delta: { type: 'input_json_delta', partial_json: call.arguments || '{}' } });
+        send('content_block_stop', { index }); index++;
+      }
+      send('message_delta', { delta: { stop_reason: finishReason === 'tool_calls' ? 'tool_use' : finishReason === 'length' ? 'max_tokens' : 'end_turn', stop_sequence: null },
+        usage: { input_tokens: inputTokens, output_tokens: outputTokens } });
+      send('message_stop');
+    },
+  };
+}
+
+export async function handleClaudeInference(payload, res, context) {
+  const { config, runtimeConfig, check, audit, timing, requests, finishers, fail } = context;
+  check();
+  const request = claudeChatRequest(payload, config), body = Buffer.from(JSON.stringify(request));
+  if (body.length > MAX_BYTES) throw invalid();
+  const pinned = await resolvePrivateModelAddress(config.endpoint.hostname, undefined, {
+    testException: runtimeConfig.value('DATA_MCP_RESULT_MODEL_TEST_EXCEPTION'), onTestExceptionUsed: context.onTestExceptionUsed });
+  check(); if (res.destroyed) return;
+  const measurement = timing.provider(body, imagePayload(request));
+  let ended = false, timer, upstream, status;
+  const finish = outcome => { if (!ended) { ended = true; measurement.end(outcome); finishers.delete(cancel); } };
+  const cancel = () => { finish('cancelled'); upstream?.destroy(); };
+  finishers.add(cancel);
+  const reject = (fatal = false) => {
+    if (fatal) fail(invalid());
+    finish('failed'); upstream?.destroy(); if (!res.headersSent) res.writeHead(502); res.end();
+  };
+  audit.modelAttemptCount++;
+  try {
+    upstream = (config.endpoint.protocol === 'https:' ? httpsRequest : httpRequest)(config.endpoint, {
+      method: 'POST', lookup: pinnedModelLookup(pinned.address, pinned.family),
+      headers: { 'content-type': 'application/json', 'content-length': body.length,
+        ...(config.apiKey ? { authorization: `Bearer ${config.apiKey}` } : {}) },
+      ...(config.endpoint.protocol === 'https:' ? { servername: config.endpoint.hostname } : {}),
+    }, response => {
+      status = response.statusCode; measurement.firstByte();
+      if (status !== 200) {
+        const chunks = []; let length = 0;
+        response.on('data', chunk => { length += chunk.length; if (length > 65536) reject(); else chunks.push(chunk); });
+        response.on('end', () => {
+          Object.assign(audit, providerFailureDiagnostic(Buffer.concat(chunks).toString('utf8')));
+          if (audit.providerErrorCategory === 'context_length') fail(new Error('result_agent_context_budget_exceeded'));
+          reject();
+        });
+        response.on('error', () => reject()); return;
+      }
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+      const stream = claudeMessageStream({ model: config.model, onFirstContent: () => measurement.firstContent(),
+        emit: (event, value) => { if (!res.destroyed) res.write(`event: ${event}\ndata: ${JSON.stringify(value)}\n\n`); } });
+      response.on('data', chunk => { try { stream.push(chunk); } catch { reject(true); } });
+      response.on('end', () => { if (ended) return; try { stream.finish(); finish('completed'); res.end(); } catch { reject(true); } });
+      response.on('error', () => reject(true));
+      response.on('close', () => { if (!response.complete) reject(true); });
+    });
+    requests.add(upstream);
+    timer = setTimeout(() => { fail(new Error('result_agent_timeout')); reject(); },
+      Math.max(1, Math.min(config.requestTimeoutMs ?? 300000, config.deadlineMs - Date.now())));
+    upstream.on('error', () => reject(status === 200));
+    upstream.on('close', () => { clearTimeout(timer); requests.delete(upstream); if (!ended) finish('interrupted'); });
+    res.on('close', () => { if (!res.writableEnded) cancel(); });
+    upstream.end(body); measurement.dispatched();
+  } catch { clearTimeout(timer); reject(); }
+}

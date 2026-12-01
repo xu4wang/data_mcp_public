@@ -407,20 +407,25 @@ durable snapshot, its artifacts and status are authoritative.
 
 ### Native result execution on this branch
 
-The dual result worker has one execution path: an isolated native Codex task
-using the configured internal provider. The retired fixed artifact executor,
+The dual result worker uses isolated native CLI tasks against the configured
+internal provider. `DATA_MCP_RESULT_CLI_KIND=claude` selects Claude Code on
+macOS; `codex` is the default for existing deployments. This is independent of
+the outer orchestration Bot's CLI. The retired fixed artifact executor,
 catalog/view quota dispatcher and presentation-schema repair pipeline have been
 removed. An explicit legacy `DATA_MCP_RESULT_EXECUTOR=functions` fails closed;
 it cannot switch processing back to the retired implementation. Single-mode
 query tools retain their existing behavior.
 
-Configure the trusted host with `DATA_MCP_RESULT_CLI_BIN`,
+Configure the trusted host with `DATA_MCP_RESULT_CLI_KIND`, `DATA_MCP_RESULT_CLI_BIN`,
 `DATA_MCP_RESULT_CLI_PYTHON`, public `DATA_MCP_RESULT_CLI_READONLY_ROOTS`, and the
 optional `DATA_MCP_RESULT_CLI_PREVIEW_COMMAND` argv for the existing renderer's
-non-sending preview. CLI inference uses Responses on the private provider;
-chunk fallback also needs Chat Completions and a same-origin tokenizer. The
-provider credential stays in the parent bridge, while the child receives a
-fresh task HOME, CODEX_HOME, temporary directory and task-only key.
+non-sending preview. Codex inference uses Responses on the private provider.
+Claude uses stream-json with its ordinary tools, a whole-process macOS
+sandbox and a task-local Messages-to-Chat-Completions bridge, including tool
+results and inline images. Chunk fallback needs Chat Completions and a
+same-origin tokenizer. Provider credentials stay in the parent bridge; the
+child receives fresh task HOME/CLI config, temporary directory and task-only
+key. Claude does not need a personal Anthropic login or an installed Codex.
 
 Only requested final attachments belong in outputs; intermediate data belongs
 in tmp. Snapshot and delivery validation remain deterministic security work,
@@ -479,3 +484,11 @@ limitation described above. Temporary probes and both test commands must run
 through the BotMux repository's `scripts/fenced-run.ts`.
 
 Optional real-CLI component tests (`test:native`) require the host fence and explicit deployment-local `DATA_MCP_NATIVE_TEST_CLI_BIN`, `DATA_MCP_NATIVE_TEST_PYTHON`, `DATA_MCP_NATIVE_TEST_READONLY_ROOTS` (JSON absolute paths), and `DATA_MCP_NATIVE_TEST_PREVIEW_COMMAND` (JSON argv). These select only test runtimes, not production configuration; no personal machine paths are committed. The default suite uses fake CLI/provider components.
+
+`npm run test:claude` needs an installed Claude Code CLI on macOS. It exercises
+real Bash/Read image tools, the protected worker and HTTP MCP bridge, immutable
+files, task deadlines with a controlled parent clock, cancellation, bounded
+retries, and rejection of malformed/duplicate tool batches before any host
+effect. The model is a local synthetic server. Supply public test dependency
+roots in `CLAUDE_TEST_READONLY_ROOTS` when necessary, and run through the same
+host fence. It does not certify a production model's calculations or vision.

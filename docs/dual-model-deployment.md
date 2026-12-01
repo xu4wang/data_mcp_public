@@ -19,7 +19,7 @@ Botmux 上游 `deepcoldy/botmux` 的 master `01dc36d7439ba1f5c67fcb7969182c06acc
 | 编排智能体 | 已有 Claude Code / Codex 等 Botmux CLI | 理解问题、明确口径、查元数据、生成只读 SQL；双模型下不读取结果正文或文件 |
 | Data MCP Python 服务 | Python 3.11+，本仓库 Python 包 | 权限、只读 SQL、数据源、签名快照、查询计划与单次执行 |
 | Data MCP Botmux 插件 | Node.js 22.13+、构建后的插件 | 可信调用绑定、受控结果、内网加工、宿主交付与安全状态 |
-| 内网结果执行器 | 已安装的 Codex CLI；本机验收版本 0.171.0 | 当前内部适配使用 app-server，连接内网模型；外层使用 Claude Code 不要求改成 Codex |
+| 内网结果执行器 | Codex CLI 或 Claude Code CLI，按 `DATA_MCP_RESULT_CLI_KIND` 明确选择 | Codex 使用 app-server；Claude 使用 stream-json 和任务级 OS 隔离；均连接内网模型，独立于外层编排 CLI |
 | 结果 Python 环境 | 独立 venv，matplotlib、openpyxl、Pillow | PNG、Excel 和图片嵌入；是按需产物依赖，不是 Python 查询服务的必装依赖 |
 | Botmux 宿主 | 包含受保护投递能力的构建 | 原话题投递、安全收据、读取隔离、身份与生命周期 |
 | 飞书资源通道（可选） | 通用确认桥接、私有授权库、受控 Lark CLI | 让内网 Agent 复用普通飞书接口，机器人创建/写入后转交 |
@@ -80,12 +80,13 @@ Python 服务的基础依赖由 `pyproject.toml` 安装：cryptography、fastapi
 | `TCHOUSE_D_USERNAME` / `TCHOUSE_D_PASSWORD` / `TCHOUSE_D_CREDENTIAL_SQL` | 使用 tchouse_d 账号解析时配置；SQL 以 union_id 为参数，返回规定的账号/密码别名 |
 | `METADATA_PROVIDER` / `DATA_MCP_METADATA_SNAPSHOT_TABLE` | 使用实际元数据提供方式和签名快照来源表 |
 | `DATA_MCP_RESULT_BINDING_HMAC_KEY` | 至少 32 字符的部署本地高熵密钥；不得跨机器随意复制或运行中更换 |
-| `DATA_MCP_RESULT_MODEL_ENDPOINT` | 内网模型的完整 Chat Completions endpoint，供溢出分块调用；正常执行会访问同源 `/v1/responses`，两者都需服务端支持，不是外层主模型地址 |
+| `DATA_MCP_RESULT_MODEL_ENDPOINT` | 内网模型的完整 Chat Completions endpoint，供分块与 Claude 正常推理调用；Codex 正常执行还访问同源 `/v1/responses`。不是外层主模型地址 |
 | `DATA_MCP_RESULT_MODEL_ALLOWED_HOSTS` | 上项精确 hostname 的逗号列表；不能写通配或借代理假 IP 绕过私网检查 |
 | `DATA_MCP_RESULT_MODEL` | 服务实际支持的精确 model name，不能只写别名猜测 |
 | `DATA_MCP_RESULT_MODEL_API_KEY` | 内网服务要求认证时的裸 Key，仅私有 env；不填写 Bearer 前缀 |
 | `DATA_MCP_RESULT_MODEL_TOKENIZE_ENDPOINT` | 必须，同源 tokenizer；真实响应须提供 count 和 max_model_len |
-| `DATA_MCP_RESULT_CLI_BIN` | 已安装 Codex CLI 的绝对路径；当前内部适配仍使用 app-server |
+| `DATA_MCP_RESULT_CLI_KIND` | `codex` 或 `claude`；缺省为 `codex`，不从外层 Bot 类型或可执行文件名推断 |
+| `DATA_MCP_RESULT_CLI_BIN` | 与 KIND 对应的已安装 CLI 绝对路径；不配置时分别使用 PATH 中的 codex / claude |
 | `DATA_MCP_RESULT_CLI_PYTHON` | 结果 venv 的 Python 绝对路径 |
 | `DATA_MCP_RESULT_CLI_READONLY_ROOTS` | JSON 绝对路径数组；包含实际 Python 基础运行库、结果 venv/包、字体等必要公共依赖 |
 | `DATA_MCP_RESULT_CLI_PREVIEW_COMMAND` | 可选，已有本地非发送预览命令的 JSON argv；没有就不设置 |
@@ -98,7 +99,17 @@ Python 服务的基础依赖由 `pyproject.toml` 安装：cryptography、fastapi
 
 DLC 仅在启用时配置：`DATA_MCP_DLC_REGION`、`DATA_MCP_DLC_CATALOG`、`DATA_MCP_DLC_DEFAULT_DATABASE`、`DATA_MCP_DLC_DATA_ENGINE_NAME`、`DATA_MCP_DLC_PRINCIPAL_MAPPING_FILE`、`DATA_MCP_DLC_AUTH_MODE`；使用 `signer` 时配置 `DATA_MCP_DLC_SIGNER_URL`/`DATA_MCP_DLC_SIGNER_TOKEN_FILE`，使用现有 Skill 时配置 `DATA_MCP_DLC_TC_CALL_PATH`、`DATA_MCP_DLC_TC_CALL_ENV_MODE`、`DATA_MCP_DLC_TC_CALL_SHELL`。具体适配和区域限制以仓库 `.env.example` 与现有数据源配置为准，不因开启双模型改变数据授权。
 
-正常内部 CLI 通过桥接访问同一 origin 的 `/v1/responses`，要求真实流式 Responses 支持；桥接不会把仅支持 Chat Completions 的服务自动变成 Responses 服务。分块兜底还使用配置的 Chat Completions endpoint，tokenizer 必须同源并返回真实容量。旧的只测 `/v1/chat/completions` 连通不能证明本版内网执行可用。
+Codex 内部 CLI 通过桥接访问同一 origin 的 `/v1/responses`，要求真实流式 Responses 支持。Claude Code 使用任务内的 Messages → Chat Completions 流式桥接，包括普通工具调用、工具结果与内嵌图片；不要求模型服务另行提供 Anthropic endpoint。两者的分块兜底仍使用配置的 Chat Completions endpoint，tokenizer 必须同源并返回真实容量。HTTP 连通不等于原生 CLI 的完整工具循环已验收。
+
+### 使用 Claude Code 作为内网执行器
+
+在宿主私有 env 中合并 `DATA_MCP_RESULT_CLI_KIND='claude'` 和对应 `DATA_MCP_RESULT_CLI_BIN`；原有模型、tokenizer、Python/字体与结果权限配置继续沿用。不要切换外层生产 Bot 的 CLI，不复制个人 Claude 登录或凭据。
+
+Claude 进程仅持有一次任务的本地网关令牌，真实模型凭据保留在宿主桥接中；普通 Bash/Read/Write/Edit/Glob/Grep 用于自主分析、图表和文件。可选 `lark_cli` 继续通过受控 MCP 网关进入现有宿主身份、权限、防重放与确认路径，不获得宿主凭据或任意外网访问。新增结果路径复用既有输入完整性校验、固定 reply.md、不可变附件快照、绝对截止与受控投递。
+
+本轮 Claude 适配仅支持 macOS，沙盒使用 sandbox-exec，覆盖整个 Claude 进程及其工具，不仅是 Bash；只开放本任务的推理/MCP 网关端口。其它平台明确拒绝此新执行器，原有 Codex 路径保持现状。缺依赖或无法执行隔离就失败，不回退为非隔离运行。已有机器级 Claude managed-settings 时明确拒绝，须先实现并验证兼容其要求的启动方式，不能静默绕过。
+
+`node scripts/test-claude-protocol.mjs` 为无真实模型的协议回归；`node scripts/test-claude-cli.mjs` 需要真实 Claude CLI 和 OS 沙盒，使用合成数据、本地假模型与真实工具执行验证。通过 `CLAUDE_TEST_READONLY_ROOTS` 提供测试机器实际的公共运行库数组，不能指向 HOME 或私有结果/配置目录。测试不代替目标机器真实内网模型的工具及看图验收。
 
 上下文容量由 tokenizer 的真实 `max_model_len` 取得，再传入内部 CLI；单改 max_tokens 不会扩大服务端窗口。模型不支持图片时，view_image 开关或传输计数也不能证明实际看图成功。
 
