@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { runNativeResultTask } from '../src/result-agent/native-cli.js';
 import { runIsolatedResultAgent } from '../src/mcp/result-agent-client.js';
 import { canonicalContext } from './test-result-context-fixture.mjs';
+import { claudeTestRuntime } from './claude-test-runtime.mjs';
 
 // Real Claude Code + real OS sandbox. Only the model HTTP server is fake;
 // tools execute normally over synthetic task-local data. No external model,
@@ -51,8 +52,7 @@ const server = createServer(async (req, res) => {
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 try {
   const taskId = randomUUID();
-  const values = { DATA_MCP_RESULT_CLI_KIND: 'claude',
-    DATA_MCP_RESULT_CLI_READONLY_ROOTS: process.env.CLAUDE_TEST_READONLY_ROOTS || (process.platform === 'darwin' ? '["/opt/homebrew"]' : '[]') };
+  const values = claudeTestRuntime();
   const result = await runNativeResultTask({ pluginHome: join(root, 'plugin'), taskId,
     config: { endpoint: new URL(`http://127.0.0.1:${server.address().port}/v1/chat/completions`), model: 'claude-synthetic-private', apiKey: 'SYNTHETIC_PARENT_KEY', deadlineMs: Date.now() + 45000 },
     envelope: { manifest: { row_count: 2 }, rows: [{ value: '1' }, { value: '2' }] },

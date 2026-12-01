@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { runNativeResultTask } from '../src/result-agent/native-cli.js';
+import { claudeTestRuntime } from './claude-test-runtime.mjs';
 
 // Real Claude and OS sandbox, real symlinked Python venv, local fake model.
 // The inherited PATH deliberately selects a failing python3. Configuration
@@ -31,7 +32,8 @@ const server = createServer(async (req, res) => {
   res.end('data: [DONE]\n\n');
 });
 try {
-  execFileSync(process.env.CLAUDE_TEST_PYTHON || 'python3', ['-m', 'venv', '--without-pip', venv], { timeout: 30000, stdio: 'pipe' });
+  const runtime = claudeTestRuntime();
+  execFileSync(runtime.DATA_MCP_RESULT_CLI_PYTHON, ['-m', 'venv', '--without-pip', venv], { timeout: 30000, stdio: 'pipe' });
   mkdirSync(fallback);
   writeFileSync(join(fallback, 'python3'), '#!/bin/sh\nexit 73\n', { mode: 0o700 });
   writeFileSync(join(venv, 'bin', 'claude'), '#!/bin/sh\nexit 77\n', { mode: 0o700 });
@@ -42,7 +44,7 @@ try {
     const values = { DATA_MCP_RESULT_CLI_KIND: 'claude',
       DATA_MCP_RESULT_CLI_PYTHON: configured ? join(venv, 'bin', 'python3') : undefined,
       DATA_MCP_RESULT_CLI_READONLY_ROOTS: JSON.stringify([
-        ...JSON.parse(process.env.CLAUDE_TEST_READONLY_ROOTS || '["/opt/homebrew"]'), venv, fallback,
+        ...JSON.parse(runtime.DATA_MCP_RESULT_CLI_READONLY_ROOTS), venv, fallback,
       ]) };
     let output, failure;
     try {

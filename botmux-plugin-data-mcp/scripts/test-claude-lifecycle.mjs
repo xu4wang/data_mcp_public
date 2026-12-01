@@ -7,8 +7,10 @@ import { randomUUID } from 'node:crypto';
 import { mock } from 'node:test';
 import { setTimeout as realTimeout } from 'node:timers/promises';
 import { runNativeResultTask, disposeNativeResultTasks } from '../src/result-agent/native-cli.js';
+import { claudeTestRuntime } from './claude-test-runtime.mjs';
 
 const root = mkdtempSync(join(tmpdir(), 'claude-lifecycle-'));
+const values = claudeTestRuntime();
 let mode, requests = 0, notify, effects = 0;
 const server = createServer(async (req, res) => {
   let raw = ''; for await (const chunk of req) raw += chunk;
@@ -35,7 +37,6 @@ const server = createServer(async (req, res) => {
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 function run(deadlineMs) {
   const taskId = randomUUID(), home = join(root, 'plugin');
-  const values = { DATA_MCP_RESULT_CLI_KIND: 'claude', DATA_MCP_RESULT_CLI_READONLY_ROOTS: process.env.CLAUDE_TEST_READONLY_ROOTS || (process.platform === 'darwin' ? '["/opt/homebrew"]' : '[]') };
   return { path: join(home, 'active-results-v1', 'native-tasks', taskId),
     result: runNativeResultTask({ pluginHome: home, taskId,
       config: { endpoint: new URL(`http://127.0.0.1:${server.address().port}/v1/chat/completions`), model: 'claude-synthetic-private', maxAttempts: ['malformed', 'duplicate'].includes(mode) ? 2 : 1, deadlineMs },
