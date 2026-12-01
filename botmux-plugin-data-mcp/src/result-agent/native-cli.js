@@ -11,6 +11,9 @@ import { snapshotNativeOutputs } from './native-snapshot.js';
 import { providerFailureDiagnostic } from './model-input.js';
 import { createNativeTiming } from './native-timing.js';
 import { createNativeStreamMetrics } from './native-stream-metrics.js';
+import { resultCliKind } from './cli-kind.js';
+import { claudeLaunch, attachClaudeProtocol, handleClaudeMcp } from './claude-cli.js';
+import { handleClaudeInference } from './claude-provider.js';
 
 const active = new Set();
 const MAX_REQUEST = 5 * 1024 * 1024;
@@ -76,6 +79,7 @@ export async function runNativeResultTask(options) {
 
 async function runNativeResultTaskImpl(options,lifetime) {
   const { config, envelope, question, outputs, pluginHome, taskId, validateNarrative } = options;
+  const cliKind = resultCliKind(options.runtimeConfig);
   if (!/^[a-f0-9-]{36}$/.test(taskId || '')) throw fail('invalid_task');
   const check = () => {
     if (Date.now() >= config.deadlineMs) throw new Error('result_agent_timeout');
@@ -108,7 +112,7 @@ async function runNativeResultTaskImpl(options,lifetime) {
   const pending = new Map();
   const staged = [];
   const resourceUrls = new Set(options.trustedResourceUrls ?? []);
-  let nativeThreadId, nativeTurnId, hostTools;
+  let nativeThreadId, nativeTurnId, hostTools, claudeProtocol;
   let child, timer, stopped = false, settled = false, nextId = 0, finalText = '', totalReplyBytes = 0;
   let succeedTurn, failTurn;
   const done = new Promise((yes, no) => { succeedTurn = yes; failTurn = no; });
@@ -117,7 +121,30 @@ async function runNativeResultTaskImpl(options,lifetime) {
   const startedAt=Date.now();
   const timing = createNativeTiming();
   const audit = { modelAttemptCount: 0, ...(config.maxAttempts===undefined||config.maxAttempts===1?{modelRetriesUsed:0}:{}), modelRepairCount:0 };
-  const server = createServer((req, res) => {
+  const gateway = (req, res) => {
+    if (cliKind === 'claude') {
+      if (req.method !== 'POST' || !['/v1/messages', '/mcp'].includes(req.url?.split('?')[0])
+        || req.headers.authorization !== `Bearer ${key}` && req.headers['x-api-key'] !== key) {
+        res.writeHead(403); res.end(); return;
+      }
+      let length = 0; const chunks = [];
+      req.on('error', () => {});
+      req.on('data', chunk => { length += chunk.length; if (length > MAX_REQUEST) { res.writeHead(413); res.end(); req.destroy(); } else chunks.push(chunk); });
+      req.on('end', async () => {
+        if (length > MAX_REQUEST || res.destroyed || stopped) return;
+        try {
+          check();
+          const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          if (req.url.split('?')[0] === '/mcp') {
+            const result = await handleClaudeMcp(payload, { definition: hostToolDefinition, hostTools, taskId });
+            if (res.destroyed || stopped) return;
+            res.writeHead(result === null ? 202 : 200, { 'content-type': 'application/json' }); res.end(result === null ? '' : JSON.stringify(result));
+          } else await handleClaudeInference(payload, res, { config, runtimeConfig: options.runtimeConfig, check, audit, timing,
+            requests: upstreamRequests, finishers: providerFinishes, fail: failTurn, onTestExceptionUsed: options.onTestExceptionUsed });
+        } catch { if (!res.headersSent) res.writeHead(403); res.end(); }
+      });
+      return;
+    }
     if (req.method !== 'POST' || req.url !== '/v1/responses' || req.headers.authorization !== `Bearer ${key}`) {
       res.writeHead(403); res.end(); return;
     }
@@ -199,7 +226,8 @@ async function runNativeResultTaskImpl(options,lifetime) {
         providerTiming.dispatched();
       } catch { if(finishProvider)finishProvider('failed');else providerTiming?.end('failed'); if (!res.headersSent) res.writeHead(403); res.end(); }
     });
-  });
+  };
+  const server = createServer(gateway);
   function finishProviderMetrics() {
     for (const finish of [...providerFinishes]) finish('cancelled');
   }
@@ -220,6 +248,11 @@ async function runNativeResultTaskImpl(options,lifetime) {
     lifetime.release(settled && options.deferCleanup === true);
   }
   lifetime.setStop(stop);
+  const hostToolDefinition = options.executeHostTool ? { type: 'function', name: 'lark_cli',
+    description: 'Run the ordinary installed Lark CLI under the host-bound identity and authorization. Credentials stay in the host. Never repeat a write with an uncertain outcome.',
+    inputSchema: { type: 'object', properties: { args: { type: 'array', items: { anyOf: [{ type: 'string' }, { type: 'object', properties: {
+      file: { type: 'string', description: 'Task-local file in tmp/ or outputs/ to snapshot for this argument' }, prefix: { type: 'string', enum: ['@'] } },
+      required: ['file'], additionalProperties: false }] }, minItems: 1, maxItems: 256 } }, required: ['args'], additionalProperties: false } } : undefined;
   try {
     await new Promise((yes, no) => { server.once('error', no); server.listen(0, '127.0.0.1', yes); });
     check();
@@ -257,11 +290,18 @@ async function runNativeResultTaskImpl(options,lifetime) {
       '-c', 'permissions.result_task.network.enabled=false', 'app-server',
     ];
     if(Number.isSafeInteger(config.contextLimitTokens))args.splice(args.length-1,0,'-c',`model_context_window=${config.contextLimitTokens}`);
-    child = spawn(options.runtimeConfig.value('DATA_MCP_RESULT_CLI_BIN') || 'codex', args, {
+    const childEnv = { PATH: process.env.PATH || '/usr/bin:/bin', LANG: process.env.LANG || 'en_US.UTF-8',
+      HOME: home, TMPDIR: temporary, TMP: temporary, TEMP: temporary,
+      TMPPREFIX: join(temporary, 'zsh'), RESULT_TASK_KEY: key, ...fenceEnv, BOTMUX_CARD_LOCAL_LINK_MODE:'disabled' };
+    const launch = cliKind === 'claude' ? claudeLaunch({ binary: options.runtimeConfig.value('DATA_MCP_RESULT_CLI_BIN') || 'claude',
+      env: childEnv, root, inputPath, readonlyRoots: dependencyRoots ? JSON.parse(dependencyRoots).map(path => realpathSync(path)) : [],
+      port: server.address().port, model: config.model,
+      instructions: RESULT_TASK_INSTRUCTIONS, taskId, hostTool: !!hostToolDefinition, maxTokens: config.maxTokens,
+      maxAttempts: config.maxAttempts, contextLimitTokens: config.contextLimitTokens })
+      : { binary: options.runtimeConfig.value('DATA_MCP_RESULT_CLI_BIN') || 'codex', args, env: { ...childEnv, CODEX_HOME: codexHome } };
+    child = spawn(launch.binary, launch.args, {
       cwd: root, detached: true,
-      env: { PATH: process.env.PATH || '/usr/bin:/bin', LANG: process.env.LANG || 'en_US.UTF-8',
-        HOME: home, CODEX_HOME: codexHome, TMPDIR: temporary, TMP: temporary, TEMP: temporary,
-        TMPPREFIX: join(temporary, 'zsh'), RESULT_TASK_KEY: key, ...fenceEnv, BOTMUX_CARD_LOCAL_LINK_MODE:'disabled' },
+      env: launch.env,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     const send = value => child.stdin.write(`${JSON.stringify(value)}\n`);
@@ -311,10 +351,18 @@ async function runNativeResultTaskImpl(options,lifetime) {
               }; visit(response);
             }
       } });
-    const lines = createInterface({ input: child.stdout });
     child.stderr.on('data', data => { totalReplyBytes += data.length; if (totalReplyBytes > MAX_REQUEST) stop(); });
     child.once('error', () => stop());
     child.once('exit', () => { if (!settled) { failTurn(fail('process_exited')); stop(); } });
+    child.stdin.on('error', () => { if (!stopped) { failTurn(fail('transport_closed')); stop(); } });
+    timer = setTimeout(() => { failTurn(new Error('result_agent_timeout')); stop(); }, Math.max(1, config.deadlineMs - Date.now()));
+    if (cliKind === 'claude') {
+      nativeThreadId = taskId; nativeTurnId = taskId;
+      claudeProtocol = attachClaudeProtocol(child, { model: config.model, taskId, timing, audit, fail: failTurn,
+        complete: text => { finalText = text; succeedTurn(); }, maxBytes: MAX_REQUEST,
+        countBytes: chunk => { totalReplyBytes += chunk.length; if (totalReplyBytes > MAX_REQUEST) { failTurn(fail('reply_too_large')); stop(); } } });
+    } else {
+    const lines = createInterface({ input: child.stdout });
     lines.on('line', line => {
       totalReplyBytes += Buffer.byteLength(line);
       if (totalReplyBytes > MAX_REQUEST) { stop(); return; }
@@ -354,12 +402,12 @@ async function runNativeResultTaskImpl(options,lifetime) {
           ? new Error('result_agent_context_budget_exceeded') : fail('turn_failed'));
       }
     });
-    timer = setTimeout(() => { failTurn(new Error('result_agent_timeout')); stop(); }, Math.max(1, config.deadlineMs - Date.now()));
     await rpc('initialize', { clientInfo: { name: 'data-mcp-result', version: '1' }, capabilities: { experimentalApi: true } });
     send({ jsonrpc: '2.0', method: 'initialized', params: {} });
     const thread = await rpc('thread/start', { cwd: root, model: config.model, modelProvider: 'result_internal', approvalPolicy: 'never', ephemeral: true, baseInstructions: RESULT_TASK_INSTRUCTIONS,
       ...(options.executeHostTool ? { dynamicTools: [{ type: 'function', name: 'lark_cli', description: 'Run the existing lark-cli through the private tool executor using the host-bound resource identity. Use its normal argv, --help, schema and skills commands; credentials stay in the private executor. API results remain inside this protected task. Never repeat a write after an uncertain outcome.', inputSchema: { type: 'object', properties: { args: { type: 'array', items: { anyOf: [{ type: 'string' }, { type: 'object', properties: { file: { type: 'string', description: 'Task-local file in tmp/ (tool input) or outputs/ (also a final attachment) to snapshot for this CLI argument' }, prefix: { type: 'string', enum: ['@'] } }, required: ['file'], additionalProperties: false }] }, minItems: 1, maxItems: 256 } }, required: ['args'], additionalProperties: false } }] } : {}) });
     nativeThreadId = thread.thread.id;
+    }
     const text = [
       'Process the attached local input.json with your normal execution tools. It contains the full returned result and trusted scope manifest.',
       ...(options.contextEvidence?['evidence.json contains the validated complete map-stage summaries and source catalog after the first context overflow. Use it for the final synthesis; the full raw result remains in input.json for exact computations and artifacts. Summaries are selected evidence, not a verbatim replacement or a proof that unmentioned events do not exist. Do not repeat the overflowing full-result read.']:[]),
@@ -375,12 +423,15 @@ async function runNativeResultTaskImpl(options,lifetime) {
       ...(preview?[`Existing single-model renderer preview command (argv): ${JSON.stringify(preview)}. The shared renderer accepts a vega-lite fenced block containing inline JSON, not a file-path placeholder. Append --content-file reply.md to preview your generated final Markdown without sending anything. Save the preview JSON in tmp/ and inspect fits and diagnostics with ordinary tools, without dumping the whole card into the conversation. Check native chart presence only when you chose a native chart. For an uploaded raster image, verify the output file and its logical-filename reference instead; a Markdown-only preview has no uploaded image keys, so do not add a native chart merely to make that preview contain a chart; do not repeat a successful preview of unchanged content, and repeat only after a change or a concrete validation error; a table fallback is not a rendered chart. Use your normal tools to correct unsupported formatting or compute a different representation, then preview again. Do not export the preview or chart JSON as extra attachments. Keep the exact final content in reply.md; do not retranscribe it through the model response. If you only return a short message directly, return only the user-facing content.`]:[]),
       `Python runtime: ${options.runtimeConfig.value('DATA_MCP_RESULT_CLI_PYTHON')||'python3'}. Explicit read-only runtime assets: ${dependencyRoots||'[]'}.`,
       'Do not emit SQL, credentials or machine paths. Include actual user-resource links returned by the granted host tool when relevant. Do not claim completion for missing files, unconfirmed writes or partial data.',
-      ...(options.executeHostTool ? ['The lark_cli tool reuses the ordinary installed Lark CLI under the host-bound resource identity and authorization. Use it for explicitly requested Lark resources, including creating and populating a Base. First consult its normal --help/skills documentation. Use the --as identity fixed by the trusted host instructions; do not choose or substitute an identity. Pass JSON values directly in argv. For a task-local file use an argument object {"file":"tmp/request.json"} or {"file":"outputs/report.xlsx"}; tool-only payloads belong in tmp/ and outputs/ remains final attachments; add "prefix":"@" for CLI flags that use @file syntax. The private executor snapshots only these task-owned files, never arbitrary host paths. No new external-network access or credentials are granted to your shell. Preserve precision when selecting field types. If the CLI reports missing permissions, report the affected operation and the exact scope names returned by the provider so the requester can authorize them; do not substitute another user or bot identity or claim the operation succeeded. Do not require permissions for operations the task does not need. If a write times out or its outcome is unknown, stop and report the partial/unknown outcome; do not repeat it.'] : []),
+      ...(options.executeHostTool ? ['The lark_cli tool (mcp__protected__lark_cli on Claude Code) reuses the ordinary installed Lark CLI under the host-bound resource identity and authorization. Use it for explicitly requested Lark resources, including creating and populating a Base. First consult its normal --help/skills documentation. Use the --as identity fixed by the trusted host instructions; do not choose or substitute an identity. Pass JSON values directly in argv. For a task-local file use an argument object {"file":"tmp/request.json"} or {"file":"outputs/report.xlsx"}; tool-only payloads belong in tmp/ and outputs/ remains final attachments; add "prefix":"@" for CLI flags that use @file syntax. The private executor snapshots only these task-owned files, never arbitrary host paths. No new external-network access or credentials are granted to your shell. Preserve precision when selecting field types. If the CLI reports missing permissions, report the affected operation and the exact scope names returned by the provider so the requester can authorize them; do not substitute another user or bot identity or claim the operation succeeded. Do not require permissions for operations the task does not need. If a write times out or its outcome is unknown, stop and report the partial/unknown outcome; do not repeat it.'] : []),
       `Requested outputs: ${JSON.stringify(outputs)}.`, `User request: ${question}`,
     ].join('\n');
-    timing.startTurn();
-    const startedTurn = await rpc('turn/start', { threadId: thread.thread.id, input: [{ type: 'text', text, text_elements: [] }] });
-    nativeTurnId = startedTurn.turn.id;
+    if (cliKind === 'codex') timing.startTurn();
+    if (cliKind === 'claude') claudeProtocol.begin(text);
+    else {
+      const startedTurn = await rpc('turn/start', { threadId: nativeThreadId, input: [{ type: 'text', text, text_elements: [] }] });
+      nativeTurnId = startedTurn.turn.id;
+    }
     await done; await hostTools.finish(); Object.assign(audit, hostTools.audit()); check();
     try{
       const verifiedInput=lifetime.track(openSync(inputPath,constants.O_RDONLY|constants.O_NOFOLLOW));

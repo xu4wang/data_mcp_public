@@ -1,0 +1,107 @@
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+import { resultCliKind } from '../src/result-agent/cli-kind.js';
+import { claudeChatRequest, claudeMessageStream } from '../src/result-agent/claude-provider.js';
+import { attachClaudeProtocol, handleClaudeMcp } from '../src/result-agent/claude-cli.js';
+import { createNativeHostTools } from '../src/result-agent/native-host-tools.js';
+
+const model = 'synthetic-private-model', taskId = '11111111-1111-4111-8111-111111111111';
+const image = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aGVsbG8=' } };
+const input = { model, stream: true, max_tokens: 2048, system: [{ type: 'text', text: 'ordinary tools' }],
+  tools: [{ name: 'Read', input_schema: { type: 'object', properties: { path: { type: 'string' } } } }],
+  messages: [
+    { role: 'user', content: [{ type: 'text', text: '原值 9007199254740993.1200' }] },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'read_1', name: 'Read', input: { path: 'outputs/final.png' } }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'read_1', content: [{ type: 'text', text: 'image result' }, image] }] },
+  ] };
+const request = claudeChatRequest(input, { model, maxTokens: 1024 });
+assert.equal(request.max_tokens, 1024);
+assert.equal(request.messages[1].content[0].text, '原值 9007199254740993.1200');
+assert.equal(request.messages[2].tool_calls[0].function.arguments, '{"path":"outputs/final.png"}');
+assert.equal(request.messages[3].tool_call_id, 'read_1');
+assert.deepEqual(request.messages[4].content, [{ type: 'image_url', image_url: { url: 'data:image/png;base64,aGVsbG8=' } }]);
+assert.deepEqual(request.tools[0].function.parameters, input.tools[0].input_schema);
+const parallel = claudeChatRequest({ ...input, messages: [
+  { role: 'assistant', content: [{ type: 'tool_use', id: 'image', name: 'Read', input: {} }, { type: 'tool_use', id: 'compute', name: 'Bash', input: {} }] },
+  { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'image', content: [image] }] },
+  { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'compute', content: 'exact tool result' }] },
+] }, { model });
+assert.deepEqual(parallel.messages.map(message => message.role), ['system', 'assistant', 'tool', 'tool', 'user']);
+assert.equal(parallel.messages[3].tool_call_id, 'compute');
+assert.equal(parallel.messages[3].content, 'exact tool result');
+assert.throws(() => claudeChatRequest({ ...input, model: 'foreign' }, { model }));
+assert.throws(() => claudeChatRequest({ ...input, messages: [{ role: 'user', content: [{ type: 'image', source: { type: 'url', url: 'https://outside.invalid' } }] }] }, { model }));
+assert.throws(() => resultCliKind({ value: () => 'unknown' }));
+assert.equal(resultCliKind({ value: () => undefined }), 'codex');
+assert.equal(resultCliKind({ value: () => 'claude' }), 'claude');
+
+function response(chunks, finish = true) {
+  const events = [], stream = claudeMessageStream({ model, emit: (type, event) => events.push(event) });
+  const data = chunks.map(chunk => `data: ${JSON.stringify(chunk)}\r\n\r\n`).join('') + (finish ? 'data: [DONE]\r\n\r\n' : '');
+  // Split every UTF-8 byte and every CRLF delimiter across chunks.
+  for (const byte of Buffer.from(data)) stream.push(Buffer.from([byte]));
+  return { stream, events };
+}
+const text = response([{ choices: [{ index: 0, delta: { content: '中文原值' }, finish_reason: null }] },
+  { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }, { choices: [], usage: { prompt_tokens: 123, completion_tokens: 45 } }]);
+text.stream.finish();
+assert.equal(text.events.find(x => x.type === 'content_block_delta').delta.text, '中文原值');
+assert.equal(text.events.at(-1).type, 'message_stop');
+assert.equal(text.events.at(-2).usage.input_tokens, 123);
+const tool = response([{ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_1', function: { name: 'Ba', arguments: '{"com' } }] } }] },
+  { choices: [{ delta: { tool_calls: [{ index: 0, function: { name: 'sh', arguments: 'mand":"echo ok"}' } }] }, finish_reason: 'tool_calls' }] }]);
+tool.stream.finish();
+assert.equal(tool.events.find(x => x.type === 'content_block_start').content_block.name, 'Bash');
+assert.equal(tool.events.find(x => x.type === 'content_block_delta').delta.partial_json, '{"command":"echo ok"}');
+const half = response([{ choices: [{ delta: { tool_calls: [
+  { index: 0, id: 'write_1', function: { name: 'mcp__protected__lark_cli', arguments: '{"args":["synthetic-write"]}' } },
+  { index: 1, id: 'broken_2', function: { name: 'Bash', arguments: '{broken' } },
+] }, finish_reason: 'tool_calls' }] }]);
+assert.throws(() => half.stream.finish());
+assert.equal(half.events.filter(event => event.type === 'content_block_start' && event.content_block.type === 'tool_use').length, 0);
+const duplicate = response([{ choices: [{ delta: { tool_calls: [0, 1].map(index => ({ index, id: 'same', function: { name: 'Bash', arguments: '{}' } })) }, finish_reason: 'tool_calls' }] }]);
+assert.throws(() => duplicate.stream.finish());
+assert.equal(duplicate.events.filter(event => event.type === 'content_block_start' && event.content_block.type === 'tool_use').length, 0);
+for (const chunks of [[], [{ choices: [{ delta: { content: 'partial' } }] }],
+  [{ choices: [{ delta: {}, finish_reason: 'tool_calls' }] }]]) {
+  const incomplete = response(chunks, false);
+  assert.throws(() => incomplete.stream.finish());
+  assert(!incomplete.events.some(x => x.type === 'message_stop'));
+}
+
+function cli() {
+  const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough() });
+  const state = { completed: [], failed: [] };
+  attachClaudeProtocol(child, { model, taskId, audit: {}, timing: { startTurn() {}, endTurn() {}, item() {}, imageToolRequested() {} },
+    fail: error => state.failed.push(error), complete: text => state.completed.push(text), maxBytes: 100000, countBytes() {} });
+  const event = value => child.stdout.write(JSON.stringify(value) + '\n');
+  return { state, event };
+}
+const good = cli();
+good.event({ type: 'system', subtype: 'init', session_id: taskId, model, tools: ['Bash', 'Read'] });
+good.event({ type: 'result', session_id: taskId, subtype: 'success', is_error: false, result: 'complete' });
+assert.deepEqual(good.state.completed, ['complete']);
+for (const init of [null, { session_id: 'foreign', model, tools: ['Bash'] }, { session_id: taskId, model, tools: ['WebFetch'] }]) {
+  const bad = cli(); if (init) bad.event({ type: 'system', subtype: 'init', ...init });
+  bad.event({ type: 'result', session_id: taskId, subtype: 'success', result: 'must not pass' });
+  assert.equal(bad.state.completed.length, 0); assert(bad.state.failed.length);
+}
+
+let effects = 0, finishExecute;
+const hostTools = createNativeHostTools({ deadlineMs: Date.now() + 10000, binding: () => ({ threadId: taskId, turnId: taskId }), check() {},
+  execute: async () => { effects++; return await new Promise(resolve => { finishExecute = resolve; }); } });
+const definition = { name: 'lark_cli', inputSchema: { type: 'object' } };
+const call = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'lark_cli', arguments: { args: ['--help'] } } };
+const one = handleClaudeMcp(call, { definition, hostTools, taskId });
+const repeated = handleClaudeMcp(call, { definition, hostTools, taskId });
+await new Promise(resolve => setImmediate(resolve));
+assert.equal(effects, 1);
+finishExecute({ exitCode: 0, stdout: 'synthetic', effectsPossible: false });
+assert.deepEqual(await one, await repeated);
+const conflict = await handleClaudeMcp({ ...call, params: { ...call.params, arguments: { args: ['write'] } } }, { definition, hostTools, taskId });
+assert.equal(conflict.result.isError, true); assert.equal(effects, 1);
+hostTools.cancel();
+const cancelled = await handleClaudeMcp({ ...call, id: 2 }, { definition, hostTools, taskId });
+assert.equal(cancelled.result.isError, true); assert.equal(effects, 1);
+console.log('Claude protocol: multimodal/tool preservation, bounded SSE, exact session, terminal failure, replay/conflict/cancel passed');
