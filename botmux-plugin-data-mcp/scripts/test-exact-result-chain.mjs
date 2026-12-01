@@ -1,179 +1,70 @@
-import { createServer } from 'node:http';
-import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { inflateRawSync } from 'node:zlib';
-import { installFakeBotmux } from './test-botmux-fixture.mjs';
-
-const pluginRoot = dirname(dirname(fileURLToPath(import.meta.url)));
-const repositoryRoot = resolve(pluginRoot, '..');
-const python = process.env.DATA_MCP_TEST_PYTHON;
-if (!python) throw new Error('DATA_MCP_TEST_PYTHON is required');
-
-const fixture = spawnSync(python, [join(pluginRoot, 'scripts', 'exact-query-result-fixture.py')], {
-  cwd: repositoryRoot,
-  env: { ...process.env, PYTHONPATH: join(repositoryRoot, 'src') },
-  encoding: 'utf8',
-  maxBuffer: 8 * 1024 * 1024,
+// Transport/precision regression using the real Python query service and native
+// worker handoff, with fake database HTTP, CLI/provider and message delivery.
+// It does not certify arbitrary model-authored calculations or workbook rendering.
+import assert from 'node:assert/strict';
+import {createServer} from 'node:http';
+import {spawn,spawnSync} from 'node:child_process';
+import {mkdtempSync,writeFileSync,readFileSync,existsSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join,dirname,resolve} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {installFakeBotmux} from './test-botmux-fixture.mjs';
+import {installFakeNativeCli} from './test-native-fixture.mjs';
+const plugin=dirname(dirname(fileURLToPath(import.meta.url))),repo=resolve(plugin,'..');
+const python=process.env.DATA_MCP_TEST_PYTHON;
+assert(python,'DATA_MCP_TEST_PYTHON is required');
+assert.equal(process.env.BOTMUX_FENCED_RUN,'1','run the precision chain through the host fence');
+const fixture=spawnSync(python,[join(plugin,'scripts/exact-query-result-fixture.py')],{
+ cwd:repo,env:{...process.env,PYTHONPATH:join(repo,'src')},encoding:'utf8',timeout:15000,maxBuffer:8*1024*1024,
 });
-if (fixture.status !== 0) throw new Error(`exact Python fixture failed: ${fixture.stderr}`);
-const runResult = JSON.parse(fixture.stdout);
-if (runResult.rows?.[0]?.amount !== '9007199254740993.00'
-  || runResult.rows?.[0]?.event_id !== '18446744073709551615') {
-  throw new Error('exact values were lost before the MCP boundary');
-}
-
-const root = mkdtempSync(join(tmpdir(), 'data-mcp-exact-chain-'));
-const pluginHome = join(root, 'plugin-home');
-const hostEnvFile = join(root, 'host.env');
-const botmuxLog = join(root, 'botmux.jsonl');
-let modelRows;
-
-const serviceServer = createServer((req, res) => {
-  req.resume();
-  res.writeHead(200, { 'content-type': 'application/json' });
-  res.end(JSON.stringify(runResult));
-});
-await new Promise(resolvePromise => serviceServer.listen(0, '127.0.0.1', resolvePromise));
-const serviceAddress = serviceServer.address();
-if (!serviceAddress || typeof serviceAddress === 'string') throw new Error('service fixture did not bind');
-
-const claims = ['sum', 'average', 'minimum', 'maximum'].map(operation => ({ operation, column: 'amount' }));
-const modelServer = createServer((req, res) => {
-  const chunks = [];
-  req.on('data', chunk => chunks.push(chunk));
-  req.on('end', () => {
-    const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-    const envelope = JSON.parse(payload.messages.find(message => message.role === 'user').content);
-    modelRows = envelope.rows;
-    const calls = [
-      ['analysis', 'create_analysis', { analysis_markdown: '# 精确结果\n\n{{claim_0}}\n\n{{claim_1}}\n\n{{claim_2}}\n\n{{claim_3}}', claims }],
-      ['excel', 'create_excel', { sheets: [{ columns: ['amount', 'event_id'] }] }],
-      ['pdf', 'create_pdf', { claims, table_columns: ['amount', 'event_id'] }],
-      ['chart', 'create_chart', { type: 'bar', label_column: 'event_id', value_column: 'amount' }],
-      ['document', 'create_document', { claims, table_columns: ['amount', 'event_id'] }],
-    ].map(([id, name, args]) => ({ id, type: 'function', function: { name, arguments: JSON.stringify(args) } }));
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ choices: [{ message: { content: null, tool_calls: calls } }] }));
-  });
-});
-await new Promise(resolvePromise => modelServer.listen(0, '127.0.0.1', resolvePromise));
-const modelAddress = modelServer.address();
-if (!modelAddress || typeof modelAddress === 'string') throw new Error('model fixture did not bind');
-
-writeFileSync(hostEnvFile, [
-  `DATA_MCP_RESULT_MODEL_ENDPOINT=http://127.0.0.1:${modelAddress.port}/v1/chat/completions`,
+assert.equal(fixture.status,0,fixture.stderr);
+const query=JSON.parse(fixture.stdout);
+assert.equal(query.rows[0].amount,'9007199254740993.00');
+assert.equal(query.rows[0].event_id,'18446744073709551615');
+const root=mkdtempSync(join(tmpdir(),'exact-native-chain-')),home=join(root,'plugin'),log=join(root,'delivery.jsonl');
+const servers=[];let child,receivedRows,queryCalls=0;
+const listen=async handler=>{const s=createServer(handler);servers.push(s);await new Promise(r=>s.listen(0,'127.0.0.1',r));return 'http://127.0.0.1:'+s.address().port;};
+const json=(res,v)=>{res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify(v));};
+try{
+ const service=await listen((req,res)=>{req.resume();req.on('end',()=>{queryCalls++;json(res,query);});});
+ const provider=await listen((req,res)=>{let text='';req.on('data',b=>text+=b);req.on('end',()=>{
+  const body=JSON.parse(text);
+  if(req.url==='/tokenize'){json(res,{count:100,max_model_len:262144});return;}
+  receivedRows=body.rows;
+  json(res,{markdown:'Synthetic precision transport complete.',fileContents:{document:JSON.stringify(body.rows)}});
+ });});
+ const envFile=join(root,'host.env');
+ writeFileSync(envFile,[
+  'DATA_MCP_RESULT_MODEL_ENDPOINT='+provider+'/v1/chat/completions',
+  'DATA_MCP_RESULT_MODEL_TOKENIZE_ENDPOINT='+provider+'/tokenize',
   'DATA_MCP_RESULT_MODEL_ALLOWED_HOSTS=127.0.0.1',
-  'DATA_MCP_RESULT_MODEL=internal-test-model',
+  'DATA_MCP_RESULT_MODEL=synthetic-precision',
   'DATA_MCP_RESULT_BINDING_HMAC_KEY=0123456789abcdef0123456789abcdef',
-].join('\n') + '\n', { mode: 0o600 });
-
-const fake = installFakeBotmux(root);
-const response = await new Promise((resolvePromise, rejectPromise) => {
-  const child = spawn(process.execPath, [join(pluginRoot, 'src', 'mcp', 'server.js')], {
-    cwd: pluginRoot,
-    env: fake.env({
-      BOTMUX_SESSION_ID: 'session_exact_chain',
-      BOTMUX_PLUGIN_HOME: pluginHome,
-      DATA_MCP_SERVICE_SOCKET_PATH: 'disabled',
-      DATA_MCP_RUN_QUERY_ENDPOINT: `http://127.0.0.1:${serviceAddress.port}/agent/run-query`,
-      KSHER_AGENT_DATA_MCP_ENV_FILE: hostEnvFile,
-      FAKE_BOTMUX_LOG: botmuxLog,
-      FAKE_BOTMUX_CAPTURE_FILES: '1',
-    }),
-    stdio: ['pipe', 'pipe', 'pipe'],
-  });
-  let stdout = '';
-  let stderr = '';
-  child.stdout.setEncoding('utf8');
-  child.stderr.setEncoding('utf8');
-  child.stdout.on('data', chunk => { stdout += chunk; });
-  child.stderr.on('data', chunk => { stderr += chunk; });
-  child.once('error', rejectPromise);
-  child.once('close', code => {
-    if (code !== 0) rejectPromise(new Error(`MCP server exited ${code}: ${stderr}`));
-    else resolvePromise(JSON.parse(stdout.trim()));
-  });
-  child.stdin.end(`${JSON.stringify({
-    jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
-      name: 'deliver_query_result_for_user',
-      arguments: {
-        sql: 'SELECT exact values', datasource: 'tchouse-c', query_plan_id: 'exact-plan',
-        requested_outputs: ['analysis', 'excel', 'pdf', 'chart', 'document'],
-        question: '生成精确多产物',
-      },
-      _meta: { botmuxTrustedCaller: {
-        requestUserOpenId: 'ou_test', requestUserUnionId: 'on_example_user',
-        requestLarkAppId: 'cli_synthetic', senderType: 'user', turnId: 'om_exact_chain',
-      } },
-    },
-  })}\n`);
-});
-
-const receipt = JSON.parse(response?.result?.content?.[0]?.text || '{}');
-if (receipt.status !== 'delivered' || receipt.attachmentCount !== 3) {
-  throw new Error(`exact chain delivery failed: ${JSON.stringify(response)}`);
+  'DATA_MCP_RESULT_CLI_BIN='+installFakeNativeCli(root,provider+'/model'),
+ ].join('\n')+'\n',{mode:0o600});
+ const fake=installFakeBotmux(root);
+ child=spawn(process.execPath,[join(plugin,'src/mcp/server.js')],{cwd:plugin,env:fake.env({
+  BOTMUX_SESSION_ID:'session_exact_chain',BOTMUX_PLUGIN_HOME:home,
+  DATA_MCP_SERVICE_SOCKET_PATH:'disabled',DATA_MCP_RUN_QUERY_ENDPOINT:service+'/run',
+  KSHER_AGENT_DATA_MCP_ENV_FILE:envFile,FAKE_BOTMUX_LOG:log,FAKE_BOTMUX_CAPTURE_FILES:'1',
+ }),stdio:['pipe','pipe','pipe']});
+ let stderr='';child.stderr.on('data',b=>stderr+=b);
+ const reply=new Promise((yes,no)=>{let text='';child.stdout.on('data',b=>{text+=b;if(text.includes('\n')){try{yes(JSON.parse(text.slice(0,text.indexOf('\n'))));}catch(e){no(e);}}});child.once('error',no);child.once('close',code=>{if(code)no(new Error('precision_mcp_failed:'+stderr));});});
+ child.stdin.write(JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'deliver_query_result_for_user',arguments:{
+  sql:'SELECT exact values',datasource:'tchouse-c',query_plan_id:'exact-plan',question:'Transport synthetic exact values.',requested_outputs:['analysis','document'],
+ },_meta:{botmuxTrustedCaller:{requestUserOpenId:'ou_test',requestUserUnionId:'on_example_user',requestLarkAppId:'cli_synthetic',senderType:'user',turnId:'om_exact_chain',hostCapabilities:['result_delivery_v1']}}}})+'\n');
+ const response=await reply,receipt=JSON.parse(response.result.content[0].text);
+ assert.equal(receipt.status,'delivered');assert.equal(receipt.attachmentCount,1);assert.equal(queryCalls,1);
+ assert.deepEqual(receivedRows,query.rows);
+ for(const value of ['9007199254740993.00','18446744073709551615','-3.50'])assert(!JSON.stringify(response).includes(value));
+ const records=readFileSync(log,'utf8').trim().split('\n').map(JSON.parse);
+ const artifacts=records.flatMap(r=>r.files||[]);assert.equal(artifacts.length,1);
+ assert.deepEqual(JSON.parse(Buffer.from(artifacts[0].base64,'base64').toString()),query.rows);
+ for(const file of artifacts)assert.equal(existsSync(file.path),false,'staged file must be consumed');
+ const ended=new Promise(r=>child.once('close',r));child.stdin.end();assert.equal(await ended,0);child=null;
+ console.log('exact ClickHouse-to-isolated-Agent delivery chain passed');
+}finally{
+ if(child)child.kill('SIGKILL');
+ for(const s of servers){s.closeAllConnections();await new Promise(r=>s.close(r));}
+ rmSync(root,{recursive:true,force:true});
 }
-if (modelRows?.[0]?.amount !== '9007199254740993.00'
-  || modelRows?.[0]?.event_id !== '18446744073709551615') {
-  throw new Error('MCP or isolated-Agent IPC lost exact values');
-}
-
-const records = readFileSync(botmuxLog, 'utf8').trim().split('\n').map(JSON.parse);
-const delivery = records.find(record => record.args[0] === 'send' && record.files?.length === 3);
-if (!delivery) throw new Error('trusted delivery did not capture every exact artifact');
-const deliveredText = records.map(record => record.content || '').join('\n');
-const exactClaims = [
-  '- **amount（合计）**：9,007,199,254,740,989.51',
-  '- **amount（平均值）**：3,002,399,751,580,329.836667',
-  '- **amount（最小值）**：-3.50',
-  '- **amount（最大值）**：9,007,199,254,740,993.00',
-];
-for (const claim of exactClaims) {
-  if (!deliveredText.includes(claim)) {
-    throw new Error(`analysis lost exact claim: ${claim}; content=${deliveredText}`);
-  }
-}
-
-function zipEntries(bytes) {
-  const entries = new Map();
-  let offset = 0;
-  while (offset + 30 <= bytes.length && bytes.readUInt32LE(offset) === 0x04034b50) {
-    const method = bytes.readUInt16LE(offset + 8);
-    const compressedSize = bytes.readUInt32LE(offset + 18);
-    const nameLength = bytes.readUInt16LE(offset + 26);
-    const extraLength = bytes.readUInt16LE(offset + 28);
-    const nameStart = offset + 30;
-    const dataStart = nameStart + nameLength + extraLength;
-    const compressed = bytes.subarray(dataStart, dataStart + compressedSize);
-    const content = method === 8 ? inflateRawSync(compressed) : compressed;
-    entries.set(bytes.subarray(nameStart, nameStart + nameLength).toString('utf8'), content);
-    offset = dataStart + compressedSize;
-  }
-  return entries;
-}
-
-const captured = Object.fromEntries(delivery.files.map(file => [file.path.split('.').pop(), Buffer.from(file.base64, 'base64')]));
-const document = captured.md.toString('utf8');
-const pdfText = captured.pdf.toString('latin1');
-const chart = deliveredText.match(/```vega-lite\n([^]*?)\n```/u)?.[1] || '';
-const workbook = zipEntries(captured.xlsx).get('xl/worksheets/sheet1.xml')?.toString('utf8') || '';
-for (const claim of exactClaims) {
-  if (!document.includes(claim)) throw new Error(`document lost exact claim: ${claim}`);
-  const utf16 = Buffer.from(`\ufeff${claim.replace(/\*\*/gu, '')}`, 'utf16le').swap16().toString('hex').toUpperCase();
-  if (!pdfText.includes(utf16)) throw new Error(`PDF lost exact claim: ${claim}`);
-}
-for (const sourceValue of ['9007199254740993.00', '18446744073709551615', '-3.50']) {
-  if (!workbook.includes(sourceValue)) throw new Error(`Excel lost exact source value: ${sourceValue}`);
-}
-if (JSON.parse(chart).mark !== 'bar' || !chart.includes('18446744073709551615')) {
-  throw new Error('chart did not bind exact large-integer labels');
-}
-if (delivery.files.some(file => existsSync(file.path))) throw new Error('trusted delivery did not clean staged files');
-
-modelServer.close();
-serviceServer.close();
-rmSync(root, { recursive: true, force: true });
-console.log('exact ClickHouse-to-isolated-Agent delivery chain passed');

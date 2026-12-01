@@ -26,8 +26,6 @@ jobs:
         env:
           HISTORY_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: python tools/check_public_repo.py --history --history-base "$HISTORY_BASE"
-      - name: Run Python tests
-        run: pytest -q
 
       - uses: actions/setup-java@v4
         with:
@@ -42,6 +40,29 @@ jobs:
           node-version: "20"
           cache: npm
           cache-dependency-path: botmux-plugin-data-mcp/package-lock.json
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.4'
+      - name: Checkout pinned host test fences
+        uses: actions/checkout@v4
+        with:
+          repository: deepcoldy/botmux
+          ref: 01dc36d7439ba1f5c67fcb7969182c06acc1bec2
+          path: .ci/botmux-fence
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/fenced-run.ts
+            /scripts/test-process-reaper.mjs
+            /test/helpers/fence-home-env.ts
+            /test/helpers/tmux-fence.ts
+            /test/helpers/hc-fence.ts
+            /src/utils/child-env.ts
+            /src/utils/traex-runtime-env.ts
+            /src/core/session-scope.ts
+      - name: Run Python tests
+        run: bun "$GITHUB_WORKSPACE/.ci/botmux-fence/scripts/fenced-run.ts" -- python -m pytest -q
       - name: Validate BotMux plugin
         working-directory: botmux-plugin-data-mcp
-        run: npm ci --ignore-scripts && npm test
+        run: |
+          npm ci --ignore-scripts
+          bun "$GITHUB_WORKSPACE/.ci/botmux-fence/scripts/fenced-run.ts" -- npm test
