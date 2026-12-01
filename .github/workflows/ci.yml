@@ -57,6 +57,7 @@ jobs:
             /test/helpers/tmux-fence.ts
             /test/helpers/hc-fence.ts
             /src/utils/child-env.ts
+            /src/utils/traex-runtime-env.ts
             /src/core/session-scope.ts
       - name: Run Python tests
         run: bun "$GITHUB_WORKSPACE/.ci/botmux-fence/scripts/fenced-run.ts" -- python -m pytest -q
