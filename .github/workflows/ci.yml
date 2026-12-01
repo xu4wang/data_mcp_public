@@ -26,8 +26,6 @@ jobs:
         env:
           HISTORY_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: python tools/check_public_repo.py --history --history-base "$HISTORY_BASE"
-      - name: Run Python tests
-        run: pytest -q
 
       - uses: actions/setup-java@v4
         with:
@@ -60,6 +58,8 @@ jobs:
             /test/helpers/hc-fence.ts
             /src/utils/child-env.ts
             /src/core/session-scope.ts
+      - name: Run Python tests
+        run: bun "$GITHUB_WORKSPACE/.ci/botmux-fence/scripts/fenced-run.ts" -- python -m pytest -q
       - name: Validate BotMux plugin
         working-directory: botmux-plugin-data-mcp
         run: |
