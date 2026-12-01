@@ -105,6 +105,8 @@ Codex 内部 CLI 通过桥接访问同一 origin 的 `/v1/responses`，要求真
 
 在宿主私有 env 中合并 `DATA_MCP_RESULT_CLI_KIND='claude'` 和对应 `DATA_MCP_RESULT_CLI_BIN`；原有模型、tokenizer、Python/字体与结果权限配置继续沿用。不要切换外层生产 Bot 的 CLI，不复制个人 Claude 登录或凭据。
 
+配置绝对路径 `DATA_MCP_RESULT_CLI_PYTHON` 后，Claude 子进程自动优先使用该 Python 所在的 bin 目录；普通 `python3` 命令因此使用结果 venv。保留 venv 的入口路径，不把 Python 软链解析为基础解释器；CLI 本身仍按原配置/PATH 选择。这个修正不改变宿主 PATH 或沙盒授权，不再需要为 PATH 额外包装 Claude 启动脚本；未配置绝对 Python 路径时保持现有 PATH 行为。
+
 Claude 进程仅持有一次任务的本地网关令牌，真实模型凭据保留在宿主桥接中；普通 Bash/Read/Write/Edit/Glob/Grep 用于自主分析、图表和文件。可选 `lark_cli` 继续通过受控 MCP 网关进入现有宿主身份、权限、防重放与确认路径，不获得宿主凭据或任意外网访问。新增结果路径复用既有输入完整性校验、固定 reply.md、不可变附件快照、绝对截止与受控投递。
 
 本轮 Claude 适配仅支持 macOS，沙盒使用 sandbox-exec，覆盖整个 Claude 进程及其工具，不仅是 Bash；只开放本任务的推理/MCP 网关端口。其它平台明确拒绝此新执行器，原有 Codex 路径保持现状。缺依赖或无法执行隔离就失败，不回退为非隔离运行。已有机器级 Claude managed-settings 时明确拒绝，须先实现并验证兼容其要求的启动方式，不能静默绕过。
