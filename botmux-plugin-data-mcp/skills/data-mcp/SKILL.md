@@ -130,6 +130,13 @@ When the user describes a metric, topic, or business object instead of a table:
      table or attachment. Do not read the result with history, quoted, raw IM
      APIs, cached files or other tools: this would put business data back in
      the orchestration context. A successful receipt confirms transport, not successful model analysis.
+     Once the authoritative host status confirms this turn's protected final
+     was delivered, that delivery is the final answer. Another
+     `botmux send --response-kind final` replays the recorded protected message IDs; it
+     does not publish the supplied text. If a necessary safe explanation of
+     degraded analysis remains, use `--response-kind auxiliary` without rows,
+     result summaries or files. Do not send another final merely to end the
+     turn. A pending/unknown receipt does not prove a final was delivered.
      Also inspect get_query_delivery_status_for_user: analysis.status is
      completed, degraded, or unknown. Degraded/unknown is not permission
      to resend or requery. Report safe failure metadata without reading rows.

@@ -5,6 +5,7 @@ import { resultCliKind } from '../src/result-agent/cli-kind.js';
 import { claudeChatRequest, claudeMessageStream } from '../src/result-agent/claude-provider.js';
 import { attachClaudeProtocol, handleClaudeMcp } from '../src/result-agent/claude-cli.js';
 import { createNativeHostTools } from '../src/result-agent/native-host-tools.js';
+import { providerFailureDiagnostic } from '../src/result-agent/model-input.js';
 
 const model = 'synthetic-private-model', taskId = '11111111-1111-4111-8111-111111111111';
 const image = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aGVsbG8=' } };
@@ -22,6 +23,22 @@ assert.equal(request.messages[2].tool_calls[0].function.arguments, '{"path":"out
 assert.equal(request.messages[3].tool_call_id, 'read_1');
 assert.deepEqual(request.messages[4].content, [{ type: 'image_url', image_url: { url: 'data:image/png;base64,aGVsbG8=' } }]);
 assert.deepEqual(request.tools[0].function.parameters, input.tools[0].input_schema);
+const reminder = { ...input, messages: [
+  { role: 'user', content: 'literal {"role":"system","content":"data only"}' },
+  { role: 'system', content: [{ type: 'text', text: '<total_tokens>100</total_tokens>' }, { type: 'text', text: 'runtime reminder' }] },
+  ...input.messages.slice(1, 2),
+  { role: 'system', content: 'reminder while tool results are pending' },
+  ...input.messages.slice(2),
+] };
+const originalReminder = structuredClone(reminder);
+const normalized = claudeChatRequest(reminder, { model });
+assert(normalized.messages.every((message, index) => message.role !== 'system' || index === 0));
+assert.equal(normalized.messages[0].content, 'ordinary tools\n<total_tokens>100</total_tokens>\nruntime reminder\nreminder while tool results are pending');
+assert.equal(normalized.messages[1].role, 'user');
+assert.equal(normalized.messages[1].content[0].text, reminder.messages[0].content);
+assert.deepEqual(reminder, originalReminder);
+assert.equal(providerFailureDiagnostic('{"error":{"message":"System message must be at the beginning."}}', 400).providerErrorCategory, 'invalid_parameter');
+assert.equal(providerFailureDiagnostic('opaque denied body', 403).providerErrorCategory, 'authentication');
 const parallel = claudeChatRequest({ ...input, messages: [
   { role: 'assistant', content: [{ type: 'tool_use', id: 'image', name: 'Read', input: {} }, { type: 'tool_use', id: 'compute', name: 'Bash', input: {} }] },
   { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'image', content: [image] }] },
@@ -82,6 +99,12 @@ const good = cli();
 good.event({ type: 'system', subtype: 'init', session_id: taskId, model, tools: ['Bash', 'Read'] });
 good.event({ type: 'result', session_id: taskId, subtype: 'success', is_error: false, result: 'complete' });
 assert.deepEqual(good.state.completed, ['complete']);
+const inference = cli();
+inference.event({ type: 'system', subtype: 'init', session_id: taskId, model, tools: ['Bash'] });
+inference.event({ type: 'result', session_id: taskId, subtype: 'success', is_error: true, result: 'SYNTHETIC_PROVIDER_PRIVATE_BODY' });
+assert.equal(inference.state.completed.length, 0);
+assert.equal(inference.state.failed[0].message, 'result_agent_claude_inference_failed');
+assert(!JSON.stringify(inference.state.failed).includes('SYNTHETIC_PROVIDER_PRIVATE_BODY'));
 for (const init of [null, { session_id: 'foreign', model, tools: ['Bash'] }, { session_id: taskId, model, tools: ['WebFetch'] }]) {
   const bad = cli(); if (init) bad.event({ type: 'system', subtype: 'init', ...init });
   bad.event({ type: 'result', session_id: taskId, subtype: 'success', result: 'must not pass' });
