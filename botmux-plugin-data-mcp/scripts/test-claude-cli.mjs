@@ -22,8 +22,13 @@ const server = createServer(async (req, res) => {
   assert.equal(req.url, '/v1/chat/completions');
   assert.equal(req.headers.authorization, 'Bearer SYNTHETIC_PARENT_KEY');
   const request = JSON.parse(raw); payloads.push(request);
+  assert(request.messages.every((message, index) => message.role !== 'system' || index === 0), 'System message must be at the beginning.');
   assert.equal(request.model, 'claude-synthetic-private');
   assert.equal(request.stream, true);
+  if (scenario === 'provider400') {
+    res.writeHead(400, { 'content-type': 'application/json' });
+    res.end('{"error":{"message":"System message must be at the beginning. SYNTHETIC_PRIVATE_ECHO"}}'); return;
+  }
   assert(request.tools.some(tool => tool.function.name === 'Bash'));
   const count = request.messages.filter(message => message.role === 'tool').length;
   const previous = count > 0;
@@ -82,4 +87,16 @@ try {
     question: 'Summarize the synthetic result.', requestedOutputs: ['analysis'], runtimeConfig: { value: key => values[key] } });
   assert.equal(isolated.markdown, 'Synthetic analysis complete.'); assert.equal(payloads.length, 1);
   console.log('real protected worker: Claude KIND/private config crosses host IPC, real capacity preflight and native processing passed');
+  scenario = 'provider400'; payloads.length = 0;
+  await assert.rejects(runIsolatedResultAgent({ pluginHome: join(root, 'plugin'), timeoutMs: 45000,
+    result: { status: 'success', datasource: 'tchouse-c', columns, rows: [{ value: '1' }], row_count: 1,
+      truncated: false, truncation_uncertain: false, result_context: canonicalContext(columns) },
+    question: 'Summarize the synthetic result.', requestedOutputs: ['analysis'], runtimeConfig: { value: key => values[key] } }), error => {
+      assert.equal(error.message, 'result_agent_http_400');
+      assert.equal(error.resultAgentAudit?.httpStatus, 400);
+      assert.equal(error.resultAgentAudit?.providerErrorCategory, 'invalid_parameter');
+      assert(!JSON.stringify(error.resultAgentAudit).includes('SYNTHETIC_PRIVATE_ECHO')); return true;
+    });
+  assert.equal(payloads.length, 1);
+  console.log('real protected worker: upstream 400 survives native CLI/worker as safe HTTP status and category, no provider echo or retry');
 } finally { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); rmSync(root, { recursive: true, force: true }); }

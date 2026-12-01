@@ -26,16 +26,24 @@ function parts(value) {
  * images and tool output remain task data; this is not a product workflow. */
 export function claudeChatRequest(payload, config) {
   if (!payload || payload.model !== config.model || payload.stream !== true || !Array.isArray(payload.messages)) throw invalid();
-  const messages = [];
-  if (payload.system) {
-    const system = parts(payload.system);
-    if (system.some(part => part.type !== 'text')) throw invalid();
-    messages.push({ role: 'system', content: system.map(part => part.text).join('\n') });
-  }
+  const system = [];
+  const collectSystem = content => {
+    const blocks = parts(content);
+    if (blocks.some(part => part.type !== 'text')) throw invalid();
+    system.push(...blocks.map(part => part.text));
+  };
+  if (payload.system) collectSystem(payload.system);
+  // Claude can append runtime reminders as system-role messages mid-turn.
+  // OpenAI-compatible templates may accept a system role only at index zero.
+  // Merge ONLY explicit system blocks, preserving all their text in order;
+  // never promote user messages, tool output or JSON-looking data to system.
+  for (const message of payload.messages) if (message?.role === 'system') collectSystem(message.content);
+  const messages = system.length ? [{ role: 'system', content: system.join('\n') }] : [];
   let expectedTools = new Set(), deferred = [];
   const flushDeferred = () => { if (!expectedTools.size) { messages.push(...deferred); deferred = []; } };
   for (const message of payload.messages) {
-    if (!['user', 'assistant', 'system'].includes(message?.role)) throw invalid();
+    if (message?.role === 'system') continue;
+    if (!['user', 'assistant'].includes(message?.role)) throw invalid();
     const content = typeof message.content === 'string' ? [{ type: 'text', text: message.content }] : message.content;
     if (!Array.isArray(content)) throw invalid();
     let normal = [];
@@ -206,11 +214,12 @@ export async function handleClaudeInference(payload, res, context) {
     testException: runtimeConfig.value('DATA_MCP_RESULT_MODEL_TEST_EXCEPTION'), onTestExceptionUsed: context.onTestExceptionUsed });
   check(); if (res.destroyed) return;
   const measurement = timing.provider(body, imagePayload(request));
-  let ended = false, timer, upstream, status;
-  const finish = outcome => { if (!ended) { ended = true; measurement.end(outcome); finishers.delete(cancel); } };
+  let ended = false, timer, upstream, status, abortResponse;
+  const finish = outcome => { if (!ended) { ended = true; clearTimeout(timer); measurement.end(outcome); finishers.delete(cancel); } };
   const cancel = () => { finish('cancelled'); upstream?.destroy(); };
   finishers.add(cancel);
   const reject = (fatal = false) => {
+    if (ended) return;
     if (fatal) fail(invalid());
     finish('failed'); upstream?.destroy(); if (!res.headersSent) res.writeHead(502); res.end();
   };
@@ -224,16 +233,29 @@ export async function handleClaudeInference(payload, res, context) {
     }, response => {
       status = response.statusCode; measurement.firstByte();
       if (status !== 200) {
+        audit.httpStatus = status;
+        Object.assign(audit, providerFailureDiagnostic('', status));
         const chunks = []; let length = 0;
-        response.on('data', chunk => { length += chunk.length; if (length > 65536) reject(); else chunks.push(chunk); });
-        response.on('end', () => {
-          Object.assign(audit, providerFailureDiagnostic(Buffer.concat(chunks).toString('utf8')));
+        const finishError = body => {
+          if (ended) return;
+          Object.assign(audit, providerFailureDiagnostic(body, status));
           if (audit.providerErrorCategory === 'context_length') fail(new Error('result_agent_context_budget_exceeded'));
-          reject();
-        });
-        response.on('error', () => reject()); return;
+          else if (status >= 400 && status < 500 && ![408, 409, 429].includes(status)) fail(new Error(`result_agent_http_${status}`));
+          finish('failed');
+          // Return only a fixed error to the task. Upstream text may echo
+          // prompts, protected rows or credentials and never crosses this bridge.
+          if (!res.headersSent) res.writeHead(status || 502, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: { type: 'api_error', message: 'private_provider_rejected' } }));
+        };
+        abortResponse = () => finishError('');
+        response.on('data', chunk => { length += chunk.length; if (length > 65536) { finishError(''); response.destroy(); } else chunks.push(chunk); });
+        response.on('end', () => finishError(Buffer.concat(chunks).toString('utf8')));
+        response.on('error', () => finishError(''));
+        response.on('close', () => { if (!response.complete) finishError(''); });
+        return;
       }
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+      abortResponse = () => reject(true);
       const stream = claudeMessageStream({ model: config.model, onFirstContent: () => measurement.firstContent(),
         emit: (event, value) => { if (!res.destroyed) res.write(`event: ${event}\ndata: ${JSON.stringify(value)}\n\n`); } });
       response.on('data', chunk => { try { stream.push(chunk); } catch { reject(true); } });
@@ -244,8 +266,11 @@ export async function handleClaudeInference(payload, res, context) {
     requests.add(upstream);
     timer = setTimeout(() => { fail(new Error('result_agent_timeout')); reject(); },
       Math.max(1, Math.min(config.requestTimeoutMs ?? 300000, config.deadlineMs - Date.now())));
-    upstream.on('error', () => reject(status === 200));
-    upstream.on('close', () => { clearTimeout(timer); requests.delete(upstream); if (!ended) finish('interrupted'); });
+    upstream.on('error', () => { if (abortResponse) abortResponse(); else reject(); });
+    // ClientRequest can close BEFORE IncomingMessage emits aborted/error.
+    // Only the response handlers (or the deadline) may settle that response;
+    // marking it ended here would swallow a partial 4xx and strand the CLI.
+    upstream.on('close', () => { requests.delete(upstream); if (status === undefined) reject(); });
     res.on('close', () => { if (!res.writableEnded) cancel(); });
     upstream.end(body); measurement.dispatched();
   } catch { clearTimeout(timer); reject(); }

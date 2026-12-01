@@ -80,7 +80,11 @@ export function attachClaudeProtocol(child, { model, taskId, timing, audit, fail
         }
       }
       if (event.type === 'result') {
-        if (!initialized || event.session_id !== taskId || event.is_error || event.subtype !== 'success' || typeof event.result !== 'string') throw new Error();
+        if (!initialized || event.session_id !== taskId) throw new Error();
+        if (event.is_error || event.subtype !== 'success') {
+          terminal = true; timing.endTurn(); fail(new Error('result_agent_claude_inference_failed')); return;
+        }
+        if (typeof event.result !== 'string') throw new Error();
         terminal = true; timing.endTurn();
         const usage = event.usage;
         if (Number.isSafeInteger(usage?.input_tokens) && usage.input_tokens >= 0) audit.promptTokens = usage.input_tokens;

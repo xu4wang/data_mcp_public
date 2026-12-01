@@ -786,6 +786,7 @@ function resultAgentAuditStatus(error) {
     'result_agent_cli_invalid_runtime_roots', 'result_agent_cli_invalid_provider_request',
     'result_agent_cli_process_exited', 'result_agent_cli_rpc_failed',
     'result_agent_cli_stopped', 'result_agent_cli_turn_failed',
+    'result_agent_claude_protocol_invalid', 'result_agent_claude_provider_invalid', 'result_agent_claude_inference_failed',
     'result_agent_process_isolation_failed',
     'result_agent_context_missing',
     'result_model_network_not_private',

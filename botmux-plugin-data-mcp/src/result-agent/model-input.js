@@ -42,15 +42,17 @@ export function decodeModelRows(payload) {
 
 // Provider text can echo prompts or credentials. Only fixed categories and
 // unambiguous token budget quantities leave this function.
-export function providerFailureDiagnostic(body) {
-  let parsed; try { parsed = JSON.parse(body); } catch { return { providerErrorCategory: 'unknown' }; }
+export function providerFailureDiagnostic(body, httpStatus) {
+  let parsed; try { parsed = JSON.parse(body); } catch { /* HTTP status still supplies a safe classification. */ }
   const error = parsed?.error;
   const text = [typeof error === 'string' ? error : error?.message, error?.code, error?.type]
     .filter(value => typeof value === 'string').join(' ').slice(0, 16000).toLowerCase();
-  const category = /context.{0,30}(?:length|window)|context_length_exceeded|too many.{0,20}tokens/u.test(text) ? 'context_length'
+  const category = httpStatus === 401 || httpStatus === 403 ? 'authentication'
+    : /context.{0,30}(?:length|window)|context_length_exceeded|too many.{0,20}tokens/u.test(text) ? 'context_length'
     : /tool.{0,40}schema|schema.{0,40}tool/u.test(text) ? 'tool_schema'
     : /invalid.{0,30}(?:parameter|argument)|unsupported.{0,30}(?:parameter|argument)/u.test(text) ? 'invalid_parameter'
     : /unauthorized|invalid.{0,10}api.{0,10}key/u.test(text) ? 'authentication'
+    : [400, 404, 405, 413, 415, 422].includes(httpStatus) ? 'invalid_parameter'
     : 'unknown';
   const out = { providerErrorCategory: category };
   if (category === 'context_length') {
