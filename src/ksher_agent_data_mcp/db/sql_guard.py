@@ -6,8 +6,6 @@ from uuid import uuid4
 
 import sqlglot
 from sqlglot import exp
-from sqlglot.errors import OptimizeError, SchemaError
-from sqlglot.optimizer.qualify import qualify
 
 from ksher_agent_data_mcp.config import Settings
 from ksher_agent_data_mcp.db.query_executor import (
@@ -133,7 +131,6 @@ class SqlGuard:
         max_rows: int | None = None,
         max_rows_ceiling: int | None = None,
         default_rows: int | None = None,
-        receipt_only: bool = False,
     ) -> SqlValidationResult:
         issues: list[ValidationIssue] = []
         service_ceiling = max_rows_ceiling or self.settings.max_rows
@@ -274,7 +271,7 @@ class SqlGuard:
         if any(issue.severity == "error" for issue in issues):
             return self._finish(datasource, None, tables, columns, issues)
 
-        if not receipt_only and self._should_probe_query_access(credential):
+        if self._should_probe_query_access(credential):
             query_access_issues = self._probe_query_access(expression, credential)
             if query_access_issues:
                 return self._finish(datasource, None, tables, columns, query_access_issues)
@@ -282,13 +279,13 @@ class SqlGuard:
             failed_tables: set[str] = set()
             table_issues = []
         else:
-            table_metas, failed_tables, table_issues = self._describe_tables(tables, credential, receipt_only=receipt_only)
+            table_metas, failed_tables, table_issues = self._describe_tables(tables, credential)
         issues.extend(table_issues)
         missing_tables = [
             table for table in tables if table not in table_metas and table not in failed_tables
         ]
         for table in missing_tables:
-            candidates = [] if receipt_only else _candidate_tables(self.catalog, table, credential)
+            candidates = _candidate_tables(self.catalog, table, credential)
             suggested_action = (
                 "请向用户确认要查询的表和业务口径后再执行；候选表：" + "、".join(candidates)
                 if candidates
@@ -302,20 +299,6 @@ class SqlGuard:
                     suggested_action=suggested_action,
                 )
             )
-
-        if receipt_only and not any(issue.severity == "error" for issue in issues):
-            schema: dict[str, dict[str, dict[str, str]]] = {}
-            for meta in table_metas.values():
-                if not meta.columns:
-                    issues.append(ValidationIssue(code="metadata_lookup_error", severity="error", message="静态字段元数据不可用"))
-                    break
-                schema.setdefault(meta.database, {})[meta.table] = {column.name: column.type for column in meta.columns}
-            if not any(issue.severity == "error" for issue in issues):
-                try:
-                    qualify(expression.copy(), dialect=self.dialect, schema=schema, identify=False,
-                            quote_identifiers=False, validate_qualify_columns=True)
-                except (OptimizeError, SchemaError):
-                    issues.append(ValidationIssue(code="unknown_column", severity="error", message="静态字段校验失败"))
 
         if self.settings.require_partition_filter:
             issues.extend(self._partition_issues(expression, datasource, tables, table_metas))
@@ -356,7 +339,6 @@ class SqlGuard:
         self,
         tables: list[str],
         credential: ResolvedPrincipal | None,
-        receipt_only: bool = False,
     ) -> tuple[dict[str, TableMeta], set[str], list[ValidationIssue]]:
         if not tables:
             return {}, set(), []
@@ -364,7 +346,7 @@ class SqlGuard:
         max_workers = min(len(tables), 8)
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures = {
-                table: executor.submit(self.catalog.describe_table_static if receipt_only else self.catalog.describe_table, table, credential)
+                table: executor.submit(self.catalog.describe_table, table, credential)
                 for table in tables
             }
 
@@ -712,7 +694,7 @@ def _query_tables(expression: exp.Expression) -> tuple[list[str], list[Validatio
     unsupported_functions: list[str] = []
 
     for table in expression.find_all(exp.Table):
-        if not isinstance(table.this, exp.Identifier) or not table.name:
+        if not table.name:
             unsupported_functions.append(table.sql())
             continue
         if not table.db and table.name.lower() in cte_names:

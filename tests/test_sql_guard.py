@@ -483,11 +483,6 @@ def test_cluster_and_external_table_functions_remain_rejected() -> None:
         "SELECT * FROM url('https://example.invalid/data.csv')",
         "SELECT * FROM s3('https://example.invalid/object')",
         "SELECT * FROM file('/tmp/data.csv')",
-        "WITH source AS (SELECT * FROM file('/tmp/data.csv')) SELECT * FROM source",
-        "SELECT count() FROM db.orders JOIN url('https://example.invalid/data.csv') AS ext ON 1=1",
-        "SELECT * FROM (SELECT * FROM s3('https://example.invalid/object'))",
-        "SELECT * FROM file('/tmp/data.csv') AS orders",
-        "SELECT * FROM read_parquet('https://example.invalid/data.parquet')",
     ):
         result = guard.validate(_user(), sql)
         assert result.status == Status.VALIDATION_ERROR

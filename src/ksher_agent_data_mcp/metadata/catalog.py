@@ -19,11 +19,6 @@ class MetadataLookupError(Exception):
 
 
 class MetadataCatalog(ABC):
-    def describe_table_static(
-        self, full_name: str, credential: ResolvedPrincipal | None = None
-    ) -> TableMeta | None:
-        return self.describe_table(full_name, credential)
-
     @abstractmethod
     def describe_table(
         self, full_name: str, credential: ResolvedPrincipal | None = None
@@ -69,45 +64,6 @@ class TChouseCMetadataCatalog(MetadataCatalog):
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self._cache: dict[tuple[str, str, str], TableMeta | None] = {}
-
-    def describe_table_static(
-        self, full_name: str, credential: CredentialRef | None = None
-    ) -> TableMeta | None:
-        if credential is None or credential.datasource != "tchouse-c":
-            raise MetadataAccessDenied("missing TChouse-C credential")
-        database, table = _split_table_name(full_name, credential)
-        target = parse_clickhouse_jdbc_url(credential.jdbc_url)
-        identifier = f"{_static_identifier(database)}.{_static_identifier(table)}"
-        try:
-            permission = execute_clickhouse_json(
-                target=target,
-                sql=f"CHECK GRANT SELECT ON {identifier}",
-                query_id=f"metadata_static_acl_{uuid4().hex}",
-                timeout_seconds=min(self.settings.query_timeout_seconds, 15),
-            )
-            rows = permission.get("data", [])
-            if len(rows) != 1 or rows[0].get("result") not in (1, "1", True):
-                raise MetadataAccessDenied("SELECT permission unavailable")
-            payload = execute_clickhouse_json(
-                target=target,
-                sql=f"DESCRIBE TABLE {identifier}",
-                query_id=f"metadata_static_schema_{uuid4().hex}",
-                timeout_seconds=min(self.settings.query_timeout_seconds, 15),
-            )
-        except MetadataAccessDenied:
-            raise
-        except HTTPError as exc:
-            if exc.code in (401, 403):
-                raise MetadataAccessDenied("metadata permission denied") from exc
-            raise MetadataLookupError("static metadata unavailable") from exc
-        except Exception as exc:
-            raise MetadataLookupError("static metadata unavailable") from exc
-        columns = [{"name": row["name"], "type": row["type"]} for row in payload.get("data", [])
-                   if isinstance(row, dict) and isinstance(row.get("name"), str)
-                   and isinstance(row.get("type"), str)]
-        if not columns:
-            raise MetadataLookupError("static schema unavailable")
-        return TableMeta(database=database, table=table, columns=columns)
 
     def describe_table(
         self, full_name: str, credential: CredentialRef | None = None
@@ -263,10 +219,6 @@ def _quote(value: str) -> str:
 
 def _identifier(value: str) -> str:
     return "`" + value.replace("`", "``") + "`"
-
-
-def _static_identifier(value: str) -> str:
-    return "`" + value.replace("\\", "\\\\").replace("`", "``") + "`"
 
 
 def _read_http_error(exc: HTTPError) -> str:

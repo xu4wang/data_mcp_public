@@ -1653,7 +1653,6 @@ async function callDataMcpService(kind, caller, args, runtimeConfig) {
     datasource,
     ...(kind === 'validate' ? {
       execution_mode: executionMode,
-      receipt_only: modelEgressContext.getStore()?.protected === true,
     } : {}),
     ...(kind === 'validate' && typeof args.repair_chain_id === 'string' && args.repair_chain_id.trim()
       ? { repair_chain_id: args.repair_chain_id.trim() }
