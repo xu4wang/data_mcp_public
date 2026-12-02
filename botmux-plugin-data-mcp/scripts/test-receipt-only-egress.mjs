@@ -1,5 +1,24 @@
 import assert from 'node:assert/strict';
 import { receiptOnlyEnabled, receiptOnlyPayload, receiptOnlyToolResult } from '../src/mcp/receipt-only-egress.js';
+import { userFailureMarkdown } from '../src/mcp/user-failure-delivery.js';
+
+for (const [failure, category] of [
+  [{error_code:'ck_47',quality_warnings:['Unknown identifier PRIVATE_FIELD in db.orders']},'sql_error'],
+  [{error_code:'unknown_column',issues:[{message:'Unknown column private_column'}]},'sql_error'],
+  [{error_code:'permission_denied',issues:[{message:'SELECT denied on private_db.orders'}]},'permission_denied'],
+  [{error_code:'query_timeout'},'timeout'],
+  [{error_name:'MEMORY_LIMIT_EXCEEDED'},'result_limit'],
+  [{error_code:'result_agent_failed'},'processing_failed'],
+  [{error_code:'result_agent_external_tool_outcome_unknown'},'delivery_uncertain'],
+]) {
+  const markdown=userFailureMarkdown(failure);
+  assert(markdown.includes(category));
+  for(const text of failure.quality_warnings||[])assert(markdown.includes(text));
+  for(const issue of failure.issues||[])assert(markdown.includes(issue.message));
+  assert.deepEqual(receiptOnlyPayload('deliver_query_result_for_user',failure),{status:'submitted'});
+}
+const secretCard=userFailureMarkdown({message:'password=private-password Bearer private-token'});
+assert(!secretCard.includes('private-password'));assert(!secretCard.includes('private-token'));
 
 const capable = { hostCapabilities: ['result_delivery_receipt_only_v1'] };
 for (const mode of ['single', 'dual']) {

@@ -61,6 +61,15 @@ const serviceServer = createServer((req, res) => {
     queryCount += 1;
     let requestBody = {};
     try { requestBody = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { /* fixture */ }
+    const classifiedFailures = {
+      qplan_sql_diagnostic: {error_code:'ck_47',result_class:'ck_query_error',quality_warnings:['Unknown identifier PRIVATE_FIELD in db.orders']},
+      qplan_permission_diagnostic: {error_code:'permission_denied',issues:[{message:'SELECT denied on private_db.orders'}]},
+      qplan_timeout_diagnostic: {error_code:'query_timeout',message:'PRIVATE_TIMEOUT_DETAIL'},
+    };
+    if(classifiedFailures[requestBody.query_plan_id]) {
+      res.writeHead(200,{'content-type':'application/json'});
+      res.end(JSON.stringify({status:'error',...classifiedFailures[requestBody.query_plan_id]}));return;
+    }
     if (['qplan_throwif_true', 'qplan_divzero_true', 'qplan_transport_failure'].includes(requestBody.query_plan_id)) {
       res.writeHead(requestBody.query_plan_id === 'qplan_transport_failure' ? 503 : 200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ status: 'error', message: 'PRIVATE_CONDITION_TRUE', error_code: 'query_failed' }));
@@ -444,7 +453,19 @@ const failureState=toolPayload((await runPlugin([{name:'get_query_delivery_statu
 assert.deepEqual(failureState,{status:'submitted'});
 assert.deepEqual(nativeFailure[0].result.content,protectedReplies[0].result.content);
 assert.equal(nativeFailure[0].result._meta.botmuxHostDelivery.readPolicy,'receipt-only');
-assert(!JSON.stringify(nativeFailure).includes('PRIVATE_NATIVE_FAILURE_DETAIL'));
+assert(!JSON.stringify(nativeFailure[0].result.content).includes('PRIVATE_NATIVE_FAILURE_DETAIL'));
+for(const [plan,category,detail] of [
+  ['qplan_sql_diagnostic','sql_error','Unknown identifier PRIVATE_FIELD in db.orders'],
+  ['qplan_permission_diagnostic','permission_denied','SELECT denied on private_db.orders'],
+  ['qplan_timeout_diagnostic','timeout','PRIVATE_TIMEOUT_DETAIL'],
+]) {
+  const replies=await runPlugin([{name:'deliver_query_result_for_user',arguments:{sql:'SELECT amount FROM fixture',query_plan_id:plan},
+    _meta:{botmuxTrustedCaller:{...protectedCaller,turnId:`om_${plan}`}}}],{DATA_MCP_RESULT_DELIVERY_READ_POLICY:'receipt-only'});
+  assert.equal(JSON.stringify(replies[0].result.content),JSON.stringify(protectedReplies[0].result.content));
+  const card=replies[0].result._meta.botmuxHostDelivery;
+  assert.equal(card.readPolicy,'receipt-only');assert(card.markdown.includes(category));assert(card.markdown.includes(detail));
+  assert(!JSON.stringify(replies[0].result.content).includes(detail));
+}
 for (const [query_plan_id, sql] of [
   ['qplan_throwif_true', 'SELECT throwIf(sum(amount) > 1000000) FROM fixture'],
   ['qplan_divzero_true', 'SELECT 1 / (SELECT sum(amount) FROM fixture)'],
@@ -456,7 +477,9 @@ for (const [query_plan_id, sql] of [
   }], { DATA_MCP_RESULT_DELIVERY_READ_POLICY: 'receipt-only' });
   assert.equal(JSON.stringify(replies[0].result.content), JSON.stringify(protectedReplies[0].result.content));
   assert.equal(replies[0].result._meta.botmuxHostDelivery.readPolicy, 'receipt-only');
-  assert(!JSON.stringify(replies).includes('PRIVATE_CONDITION_TRUE'));
+  if(query_plan_id==='qplan_transport_failure')assert(replies[0].result._meta.botmuxHostDelivery.markdown.includes('HTTP 503'));
+  else assert(replies[0].result._meta.botmuxHostDelivery.markdown.includes('PRIVATE_CONDITION_TRUE'));
+  assert(!JSON.stringify(replies[0].result.content).includes('PRIVATE_CONDITION_TRUE'));
 }
 
 modelServer.close();
