@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 if (process.env.BOTMUX_FENCED_RUN !== '1') throw new Error('fenced_runtime_required');
 const scripts = [
+  'test-user-authorized-resource-bridge',
   'test-external-readonly-recovery', 'test-resource-operation-scope', 'test-resource-audit-budget',
   'test-registered-resource-inspection', 'test-registered-resource-authority',
   'test-private-tool-diagnostic',

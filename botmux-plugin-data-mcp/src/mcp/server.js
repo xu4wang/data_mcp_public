@@ -1,4 +1,7 @@
 import { privateToolForCurrentCall, runPrivateToolCall, cancelPrivateToolCall } from './private-lark-tools.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { receiptOnlyEnabled, receiptOnlyToolResult } from './receipt-only-egress.js';
+import { userFailureMarkdown } from './user-failure-delivery.js';
 import { resultExternalToolPolicy } from './external-tool-policy.js';
 import {storageFailureCode} from './storage-outcome.js';
 import {followupProcessingFailure} from './followup-processing-failure.js';
@@ -41,6 +44,7 @@ const stagedOutboundArtifacts = new Set();
 const directDeliveryQueues = new Map();
 let hostEnvCache;
 let packageVersionCache;
+const modelEgressContext = new AsyncLocalStorage();
 
 function assertNoSensitiveProcessEnv(env = process.env) {
   if (SENSITIVE_PROCESS_ENV_KEYS.some(key => Object.hasOwn(env, key))) {
@@ -98,7 +102,9 @@ function send(message) {
 }
 
 function ok(id, result) {
-  send({ jsonrpc: '2.0', id, result });
+  const context = modelEgressContext.getStore();
+  send({ jsonrpc: '2.0', id, result: context?.protected
+    ? receiptOnlyToolResult(context.name, result) : result });
 }
 
 function error(id, code, message, data) {
@@ -1061,7 +1067,8 @@ async function deliverQueryResult(caller, args, runtimeConfig) {
     throw error;
   }
   if (result?.status !== 'success') {
-    const failure = deterministicDlcFailure(result, args);
+    const failure = modelEgressContext.getStore()?.protected
+      ? { markdown: userFailureMarkdown(result) } : deterministicDlcFailure(result, args);
     if (!failure) {
       if (store && Number.isSafeInteger(reservedVersion)) {
         store.clearIfVersion(identity, reservedRevision());
@@ -1123,8 +1130,10 @@ async function deliverQueryResult(caller, args, runtimeConfig) {
         );
       } catch { /* best-effort non-sensitive audit */ }
     }
-    authored = deterministicAnalysisFallback(result, args, errorCode, error?.resultAgentAudit)
-      || deterministicResultAgentFailure(result, args, errorCode);
+    authored = modelEgressContext.getStore()?.protected
+      ? { markdown: userFailureMarkdown({ error_code: errorCode, stage: 'result_processing' }), files: [] }
+      : deterministicAnalysisFallback(result, args, errorCode, error?.resultAgentAudit)
+        || deterministicResultAgentFailure(result, args, errorCode);
     analysisOutcome = analysisOutcomeFor(error?.resultAgentAudit,errorCode);
   }
   let committedVersion;
@@ -1315,8 +1324,18 @@ function directReplyFailure(error) {
   };
 }
 
+function protectedFailureDelivery(caller, failure) {
+  return prepareHostResultDelivery(caller, {
+    schemaVersion: 1,
+    deliveryId: `data-result-error-${randomUUID()}`,
+    markdown: userFailureMarkdown(failure),
+    responseKind: 'final',
+  }, nonBlankProcessEnv('BOTMUX_PLUGIN_HOME'));
+}
+
 async function sendPreparedDirectReply(caller, prepared) {
-  if (prepared.error) return prepared.error;
+  if (prepared.error) return modelEgressContext.getStore()?.protected
+    ? protectedFailureDelivery(caller, prepared.error) : prepared.error;
   const paths = Array.isArray(prepared.delivery?.files)
     ? prepared.delivery.files.map(file => file?.path).filter(Boolean)
     : [];
@@ -1636,7 +1655,9 @@ async function callDataMcpService(kind, caller, args, runtimeConfig) {
     caller_captured_at: caller.capturedAt ?? null,
     sql,
     datasource,
-    ...(kind === 'validate' ? { execution_mode: executionMode } : {}),
+    ...(kind === 'validate' ? {
+      execution_mode: executionMode,
+    } : {}),
     ...(kind === 'validate' && typeof args.repair_chain_id === 'string' && args.repair_chain_id.trim()
       ? { repair_chain_id: args.repair_chain_id.trim() }
       : {}),
@@ -1650,6 +1671,10 @@ async function callDataMcpService(kind, caller, args, runtimeConfig) {
       ? await postJsonOverUrl(explicit || serviceEndpoint(kind, runtimeConfig), payload, runtimeConfig)
       : await postJsonOverUnixSocket(socketPath, servicePath(kind), payload, runtimeConfig);
   } catch (err) {
+    if (kind === 'run' && modelEgressContext.getStore()?.protected
+      && err?.message === 'data_mcp_service_transport_timeout') {
+      return { status: 'error', error_code: 'query_timeout', message: 'Data MCP 服务响应超时' };
+    }
     return {
       status: 'error',
       result_class: 'inconclusive',
@@ -2176,13 +2201,26 @@ input.on('line', (line) => {
     return;
   }
   if (request.method === 'tools/call') {
-    runPrivateToolCall(request, () => handleToolCall(request)).catch((err) => {
-      error(
-        request.id,
-        -32000,
-        'data_mcp_plugin_error',
-        'internal_error',
-      );
+    const caller = trustedCallerFrom(request);
+    let protectedEgress = false;
+    try {
+      protectedEgress = receiptOnlyEnabled(dataMcpModelMode(), caller,
+        nonBlankProcessEnv('DATA_MCP_RESULT_DELIVERY_READ_POLICY'));
+    } catch {}
+    modelEgressContext.run({ protected: protectedEgress, name: request.params?.name }, async () => {
+      try {
+        await runPrivateToolCall(request, () => handleToolCall(request));
+      } catch {
+        if (protectedEgress && ['deliver_query_result_for_user', 'continue_query_result_for_user'].includes(request.params?.name)) {
+          try { ok(request.id, protectedFailureDelivery(caller)); return; } catch {}
+        }
+        error(
+          request.id,
+          -32000,
+          'data_mcp_plugin_error',
+          'internal_error',
+        );
+      }
     });
     return;
   }

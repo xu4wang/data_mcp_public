@@ -61,6 +61,20 @@ const serviceServer = createServer((req, res) => {
     queryCount += 1;
     let requestBody = {};
     try { requestBody = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { /* fixture */ }
+    const classifiedFailures = {
+      qplan_sql_diagnostic: {error_code:'ck_47',result_class:'ck_query_error',quality_warnings:['Unknown identifier PRIVATE_FIELD in db.orders']},
+      qplan_permission_diagnostic: {error_code:'permission_denied',issues:[{message:'SELECT denied on private_db.orders'}]},
+      qplan_timeout_diagnostic: {error_code:'query_timeout',message:'PRIVATE_TIMEOUT_DETAIL'},
+    };
+    if(classifiedFailures[requestBody.query_plan_id]) {
+      res.writeHead(200,{'content-type':'application/json'});
+      res.end(JSON.stringify({status:'error',...classifiedFailures[requestBody.query_plan_id]}));return;
+    }
+    if (['qplan_throwif_true', 'qplan_divzero_true', 'qplan_transport_failure'].includes(requestBody.query_plan_id)) {
+      res.writeHead(requestBody.query_plan_id === 'qplan_transport_failure' ? 503 : 200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ status: 'error', message: 'PRIVATE_CONDITION_TRUE', error_code: 'query_failed' }));
+      return;
+    }
     const responseBody = requestBody.query_plan_id === 'qplan_dlc_failure'
       ? dlcFailureResult : runResult;
     res.writeHead(200, { 'content-type': 'application/json', 'x-request-id': 'req_delivery_fixture' });
@@ -140,7 +154,11 @@ function runPlugin(requests, extraEnv = {}) {
     child.once('error', reject);
     child.once('close', code => {
       if (code !== 0) reject(new Error(`plugin exited ${code}: ${stderr}`));
-      else resolve(stdout.trim().split('\n').filter(Boolean).map(JSON.parse));
+      else {
+        assert(!stderr.includes(sentinel));
+        assert(!stderr.includes('PRIVATE_NATIVE_FAILURE_DETAIL'));
+        resolve(stdout.trim().split('\n').filter(Boolean).map(JSON.parse));
+      }
     });
     child.stdin.end(requests.map((request, index) => JSON.stringify({
       jsonrpc: '2.0', id: index + 1, method: 'tools/call', params: request,
@@ -156,7 +174,7 @@ const rejectedHost = await runPlugin([{
   name: 'deliver_query_result_for_user', arguments: { sql: 'SELECT amount FROM fixture', query_plan_id: 'unsupported-host' },
   _meta: { botmuxTrustedCaller: caller },
 }], { DATA_MCP_RESULT_DELIVERY_READ_POLICY: 'receipt-only' });
-if (queryCount !== 0 || !JSON.stringify(rejectedHost).includes('protected_result_host_required')) {
+if (queryCount !== 0 || JSON.parse(rejectedHost[0].result.content[0].text).status !== 'submitted') {
   throw new Error('unsupported protected host must reject before SQL/model access');
 }
 const responses = await runPlugin([
@@ -420,15 +438,49 @@ if (JSON.stringify(protectedReplies[0].result.content).includes(modelOutput)
 if (envelope.files.some(file => !existsSync(file.path))) throw new Error('plugin deleted files before host custody transfer');
 const hostStatus = toolPayload((await runPlugin([{ name: 'get_query_delivery_status_for_user', arguments: {},
   _meta: { botmuxTrustedCaller: protectedCaller } }], { DATA_MCP_RESULT_DELIVERY_READ_POLICY: 'receipt-only', BOTMUX_PLUGIN_ID: 'data-mcp-test-clone' }))[0]);
-if (hostStatus.status !== 'host_status_required' || hostStatus.deliveryId !== envelope.deliveryId
-  || hostStatus.next_action !== 'botmux_result_delivery_status') throw new Error('plugin confused handoff with provider success');
-assert.equal(hostStatus.pluginId,'data-mcp-test-clone');
+assert.deepEqual(hostStatus, { status: 'submitted' });
+const protectedContinuation = await runPlugin([{
+  name: 'continue_query_result_for_user', arguments: { requested_outputs: ['analysis'], question: 'synthetic follow-up' },
+  _meta: { botmuxTrustedCaller: { ...protectedCaller, turnId: 'om_host_continuation' } },
+}], { DATA_MCP_RESULT_DELIVERY_READ_POLICY: 'receipt-only' });
+const continuedEnvelope = protectedContinuation[0]?.result?._meta?.botmuxHostDelivery;
+assert(continuedEnvelope?.markdown);
+assert.deepEqual(toolPayload(protectedContinuation[0]), { status: 'submitted' });
 nativeTurnFailuresRemaining=1;
 const failedNativeCaller={...protectedCaller,turnId:'om_native_start_failure'};
 const nativeFailure=await runPlugin([{name:'deliver_query_result_for_user',arguments:{sql:'SELECT amount FROM fixture',query_plan_id:'native-failure',requested_outputs:['analysis']},_meta:{botmuxTrustedCaller:failedNativeCaller}}],{DATA_MCP_RESULT_DELIVERY_READ_POLICY:'receipt-only',BOTMUX_PLUGIN_ID:'data-mcp-test-clone'});
-const failureState=toolPayload((await runPlugin([{name:'get_query_delivery_status_for_user',arguments:{},_meta:{botmuxTrustedCaller:failedNativeCaller}}],{DATA_MCP_RESULT_DELIVERY_READ_POLICY:'receipt-only',BOTMUX_PLUGIN_ID:'data-mcp-test-clone'}))[0]);assert.equal(failureState.status,'host_status_required',JSON.stringify(failureState));
-assert.equal(failureState.analysis.error_code,'result_agent_cli_turn_failed');
-assert(!JSON.stringify(nativeFailure).includes('PRIVATE_NATIVE_FAILURE_DETAIL'));
+const failureState=toolPayload((await runPlugin([{name:'get_query_delivery_status_for_user',arguments:{},_meta:{botmuxTrustedCaller:failedNativeCaller}}],{DATA_MCP_RESULT_DELIVERY_READ_POLICY:'receipt-only',BOTMUX_PLUGIN_ID:'data-mcp-test-clone'}))[0]);
+assert.deepEqual(failureState,{status:'submitted'});
+assert.deepEqual(nativeFailure[0].result.content,protectedReplies[0].result.content);
+assert.equal(nativeFailure[0].result._meta.botmuxHostDelivery.readPolicy,'receipt-only');
+assert(!JSON.stringify(nativeFailure[0].result.content).includes('PRIVATE_NATIVE_FAILURE_DETAIL'));
+for(const [plan,category,detail] of [
+  ['qplan_sql_diagnostic','sql_error','Unknown identifier PRIVATE_FIELD in db.orders'],
+  ['qplan_permission_diagnostic','permission_denied','SELECT denied on private_db.orders'],
+  ['qplan_timeout_diagnostic','timeout','PRIVATE_TIMEOUT_DETAIL'],
+]) {
+  const replies=await runPlugin([{name:'deliver_query_result_for_user',arguments:{sql:'SELECT amount FROM fixture',query_plan_id:plan},
+    _meta:{botmuxTrustedCaller:{...protectedCaller,turnId:`om_${plan}`}}}],{DATA_MCP_RESULT_DELIVERY_READ_POLICY:'receipt-only'});
+  assert.equal(JSON.stringify(replies[0].result.content),JSON.stringify(protectedReplies[0].result.content));
+  const card=replies[0].result._meta.botmuxHostDelivery;
+  assert.equal(card.readPolicy,'receipt-only');assert(card.markdown.includes(category));assert(card.markdown.includes(detail));
+  assert(!JSON.stringify(replies[0].result.content).includes(detail));
+}
+for (const [query_plan_id, sql] of [
+  ['qplan_throwif_true', 'SELECT throwIf(sum(amount) > 1000000) FROM fixture'],
+  ['qplan_divzero_true', 'SELECT 1 / (SELECT sum(amount) FROM fixture)'],
+  ['qplan_transport_failure', 'SELECT amount FROM fixture'],
+]) {
+  const replies = await runPlugin([{ name: 'deliver_query_result_for_user',
+    arguments: { sql, query_plan_id },
+    _meta: { botmuxTrustedCaller: { ...protectedCaller, turnId: `om_${query_plan_id}` } },
+  }], { DATA_MCP_RESULT_DELIVERY_READ_POLICY: 'receipt-only' });
+  assert.equal(JSON.stringify(replies[0].result.content), JSON.stringify(protectedReplies[0].result.content));
+  assert.equal(replies[0].result._meta.botmuxHostDelivery.readPolicy, 'receipt-only');
+  if(query_plan_id==='qplan_transport_failure')assert(replies[0].result._meta.botmuxHostDelivery.markdown.includes('HTTP 503'));
+  else assert(replies[0].result._meta.botmuxHostDelivery.markdown.includes('PRIVATE_CONDITION_TRUE'));
+  assert(!JSON.stringify(replies[0].result.content).includes('PRIVATE_CONDITION_TRUE'));
+}
 
 modelServer.close();
 serviceServer.close();
