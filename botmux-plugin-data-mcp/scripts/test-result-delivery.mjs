@@ -140,7 +140,11 @@ function runPlugin(requests, extraEnv = {}) {
     child.once('error', reject);
     child.once('close', code => {
       if (code !== 0) reject(new Error(`plugin exited ${code}: ${stderr}`));
-      else resolve(stdout.trim().split('\n').filter(Boolean).map(JSON.parse));
+      else {
+        assert(!stderr.includes(sentinel));
+        assert(!stderr.includes('PRIVATE_NATIVE_FAILURE_DETAIL'));
+        resolve(stdout.trim().split('\n').filter(Boolean).map(JSON.parse));
+      }
     });
     child.stdin.end(requests.map((request, index) => JSON.stringify({
       jsonrpc: '2.0', id: index + 1, method: 'tools/call', params: request,
@@ -156,7 +160,7 @@ const rejectedHost = await runPlugin([{
   name: 'deliver_query_result_for_user', arguments: { sql: 'SELECT amount FROM fixture', query_plan_id: 'unsupported-host' },
   _meta: { botmuxTrustedCaller: caller },
 }], { DATA_MCP_RESULT_DELIVERY_READ_POLICY: 'receipt-only' });
-if (queryCount !== 0 || !JSON.stringify(rejectedHost).includes('protected_result_host_required')) {
+if (queryCount !== 0 || JSON.parse(rejectedHost[0].result.content[0].text).status !== 'unknown') {
   throw new Error('unsupported protected host must reject before SQL/model access');
 }
 const responses = await runPlugin([
@@ -421,13 +425,20 @@ if (envelope.files.some(file => !existsSync(file.path))) throw new Error('plugin
 const hostStatus = toolPayload((await runPlugin([{ name: 'get_query_delivery_status_for_user', arguments: {},
   _meta: { botmuxTrustedCaller: protectedCaller } }], { DATA_MCP_RESULT_DELIVERY_READ_POLICY: 'receipt-only', BOTMUX_PLUGIN_ID: 'data-mcp-test-clone' }))[0]);
 if (hostStatus.status !== 'host_status_required' || hostStatus.deliveryId !== envelope.deliveryId
-  || hostStatus.next_action !== 'botmux_result_delivery_status') throw new Error('plugin confused handoff with provider success');
+  || Object.keys(hostStatus).some(key => !['status', 'deliveryId', 'pluginId'].includes(key))) throw new Error('plugin confused handoff with provider success');
 assert.equal(hostStatus.pluginId,'data-mcp-test-clone');
+const protectedContinuation = await runPlugin([{
+  name: 'continue_query_result_for_user', arguments: { requested_outputs: ['analysis'], question: 'synthetic follow-up' },
+  _meta: { botmuxTrustedCaller: { ...protectedCaller, turnId: 'om_host_continuation' } },
+}], { DATA_MCP_RESULT_DELIVERY_READ_POLICY: 'receipt-only' });
+const continuedEnvelope = protectedContinuation[0]?.result?._meta?.botmuxHostDelivery;
+assert(continuedEnvelope?.markdown);
+assert.deepEqual(toolPayload(protectedContinuation[0]), { status: 'submitted', deliveryId: continuedEnvelope.deliveryId });
 nativeTurnFailuresRemaining=1;
 const failedNativeCaller={...protectedCaller,turnId:'om_native_start_failure'};
 const nativeFailure=await runPlugin([{name:'deliver_query_result_for_user',arguments:{sql:'SELECT amount FROM fixture',query_plan_id:'native-failure',requested_outputs:['analysis']},_meta:{botmuxTrustedCaller:failedNativeCaller}}],{DATA_MCP_RESULT_DELIVERY_READ_POLICY:'receipt-only',BOTMUX_PLUGIN_ID:'data-mcp-test-clone'});
 const failureState=toolPayload((await runPlugin([{name:'get_query_delivery_status_for_user',arguments:{},_meta:{botmuxTrustedCaller:failedNativeCaller}}],{DATA_MCP_RESULT_DELIVERY_READ_POLICY:'receipt-only',BOTMUX_PLUGIN_ID:'data-mcp-test-clone'}))[0]);assert.equal(failureState.status,'host_status_required',JSON.stringify(failureState));
-assert.equal(failureState.analysis.error_code,'result_agent_cli_turn_failed');
+assert.deepEqual(Object.keys(failureState).sort(), ['deliveryId', 'pluginId', 'status']);
 assert(!JSON.stringify(nativeFailure).includes('PRIVATE_NATIVE_FAILURE_DETAIL'));
 
 modelServer.close();

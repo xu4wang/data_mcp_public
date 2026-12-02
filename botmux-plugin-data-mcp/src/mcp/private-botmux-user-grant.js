@@ -55,9 +55,11 @@ export function requestBotmuxUserGrant(config, caller, deadlineMs, signal) {
           operations.delete(requestId); clearTimeout(pending.timer); rejectOperation(new Error('protected_tool_confirmation_unavailable'));
         });
       });
+      const confirmOperation = request => operation({ ...request, action: 'confirm' });
+      confirmOperation.objects = request => operation(request);
       resolve({ mode: message.mode ?? 'user', appId: message.appId, credential: message.credential, expiresAt: message.expiresAt, release,
         ...(message.operationAuthority === true ? {
-          confirmOperation: request => operation({ ...request, action: 'confirm' }),
+          confirmOperation,
           assertLiveAuthority: async () => { if (await operation({ action: 'check' }) !== true) throw new Error('protected_tool_authority_revoked'); },
         } : {}),
         ...(Array.isArray(message.scopes) && message.scopes.length <= 1024 && message.scopes.every(s => typeof s === 'string' && /^[A-Za-z0-9_.:-]{1,200}$/.test(s)) ? { scopes: message.scopes } : {}),

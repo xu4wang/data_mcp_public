@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, readdirSync, lstatSync, openSync, closeSync, unlinkSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { readPrivateFile } from './private-paths.js';
-import { LARK_RESOURCE_RULES } from './lark-resource-rules.js';
+import { LARK_RESOURCE_RULES, larkResourceTarget } from './lark-resource-rules.js';
 import { ResourceAuditBudget } from './resource-audit-budget.js';
 import { destructiveLarkRequest } from './lark-destructive-policy.js';
 import { registeredResourceAuthority, resourceApprovalRequest, assertResourceHistory } from './registered-resource-authority.js';
@@ -22,6 +22,7 @@ export class ResourceOperationScope {
     if (!['user', 'bot'].includes(resourceIdentity)) fail('configuration_invalid');
     this.resourceIdentity = resourceIdentity;
     this.approve = approve; this.authority = assertAuthority; this.rules = rules;
+    this.objects = typeof approve?.objects === 'function' ? request => approve.objects(request) : undefined;
     this.live = assertLive;
     if (!['feishu', 'lark'].includes(brand)) fail('configuration_invalid');
     this.origin = brand === 'lark' ? 'https://open.larksuite.com' : 'https://open.feishu.cn';
@@ -100,7 +101,9 @@ export class ResourceOperationScope {
     }
     const rootRule = this.rules.find(rule => (frame.command === rule.command || frame.command === 'api') && frame.method === rule.method
       && request.url.pathname === rule.collection && !request.url.search);
-    if ((!previous && !rootRule) || previous?.continuation) {
+    const target = this.objects && !previous && !rootRule ? larkResourceTarget(this.rules, frame.method, request.url.pathname) : undefined;
+    if ((rootRule?.objectKind === 'document' || target?.rule.objectKind === 'document') && !this.objects) fail('resource_authority_required');
+    if ((!previous && !rootRule && !target) || previous?.continuation) {
       this.registered ??= registeredResourceAuthority({store: this.store, identity: this.identity, revision: this.revision,
         caller: this.caller, brand: this.origin.includes('larksuite') ? 'lark' : 'feishu', resourceIdentity: this.resourceIdentity});
       this.registered.check(this.name, {method: frame.method, ...request});
@@ -113,14 +116,14 @@ export class ResourceOperationScope {
       this.check();
       let record = this.read();
       if (!record) {
-        if ((!rootRule && !this.registered) || typeof this.approve !== 'function') fail('new_resource_authorization_required');
+        if ((!rootRule && !this.registered && !target) || typeof this.approve !== 'function') fail('new_resource_authorization_required');
         const base = this.registered?.checkpoint.record;
         record = { schemaVersion: 1, operationId: `resource-op-${randomUUID()}`, binding: this.store.binding(this.identity).bindingKey,
           generationId: this.revision.generationId, version: this.revision.version, turnId: this.caller.turnId,
-          origin: this.origin, resourceIdentity: this.resourceIdentity, ownerOpenId: this.caller.openId, state: 'awaiting_approval', rule: rootRule?.kind ?? base.rule, ruleRevision: rootRule?.revision ?? base.ruleRevision,
-          ...(base ? {resourceId: base.resourceId, continuation: this.registered.continuation} : {}),
-          rootIntent: request.intentHash, receipts: [], pending: { callId: frame.callId, channelId: this.channelId, intentHash: request.intentHash, root: !base, requiresApproval: true } };
-        if (base) record.pending.transfer = this.assertDestination(record, frame, request);
+          origin: this.origin, resourceIdentity: this.resourceIdentity, ownerOpenId: this.caller.openId, state: 'awaiting_approval', rule: rootRule?.kind ?? target?.rule.kind ?? base.rule, ruleRevision: rootRule?.revision ?? target?.rule.revision ?? base.ruleRevision,
+          ...(base ? {resourceId: base.resourceId, continuation: this.registered.continuation} : target ? {resourceId: target.id, externalTarget: true} : {}),
+          rootIntent: request.intentHash, receipts: [], pending: { callId: frame.callId, channelId: this.channelId, intentHash: request.intentHash, root: !base && !target, requiresApproval: true } };
+        if (base || target) record.pending.transfer = this.assertDestination(record, frame, request);
         record.pending.intent = intent;
         record.pending.approval = resourceApprovalRequest({frame, request, record, revision: this.revision, caller: this.caller, resourceIdentity: this.resourceIdentity});
         record.pending.reservation = this.reserve(record);
@@ -135,10 +138,14 @@ export class ResourceOperationScope {
         && receipt.intent?.bodySha256 === sha(request.body)) || receipt.callId === frame.callId)) fail('already_attempted');
       record.pending = { callId: frame.callId, channelId: this.channelId, intentHash: request.intentHash, root: false, transfer };
       record.pending.intent = intent;
+      if (transfer) {
+        record.state = 'awaiting_approval'; record.pending.requiresApproval = true;
+        record.pending.approval = resourceApprovalRequest({frame, request, record, revision: this.revision, caller: this.caller, resourceIdentity: this.resourceIdentity});
+      }
       record.pending.reservation = this.reserve(record);
       try { this.save(record); }
       catch (error) { this.budget.release(record.pending.reservation, { operationId: record.operationId, ...record.pending }); throw error; }
-      return { record, needsApproval: false };
+      return { record, needsApproval: transfer };
     });
     try {
       if (reserved.needsApproval) {
@@ -157,6 +164,13 @@ export class ResourceOperationScope {
         });
       }
       this.checkHistory(reserved.record, frame, request);
+      if (this.objects) {
+        const current = this.read();
+        if (await this.objects(this.objectRequest('objects.begin', current)) !== true) fail('user_write_permission_required');
+        this.check();
+        const checked = this.read();
+        if (checked?.state !== 'active' || checked.pending?.callId !== frame.callId) fail('outcome_unknown');
+      }
       // The durable pending step precedes the permission to send an HTTP write.
       this.check(); this.possibleEffects = true;
       return { allowed: true, capture: true };
@@ -171,6 +185,16 @@ export class ResourceOperationScope {
       throw error;
     }
   }
+  objectRequest(action, record, providerAck) {
+    const rule = this.rules.find(rule => rule.kind === record.rule);
+    const intent = record.pending.intent;
+    const url = new URL(intent.url);
+    url.search = '';
+    return {action, operationId: record.operationId, revision: {...this.revision}, resourceIdentity: this.resourceIdentity,
+      command: intent.command, method: intent.method, url: url.href, body: '', intentHash: record.pending.intentHash,
+      ...(record.resourceId ? {object: {kind: rule.objectKind ?? 'base', id: record.resourceId}} : {}),
+      ...(providerAck ? {providerAck} : {})};
+  }
   checkHistory(record, frame, request) {
     if (this.registered) this.registered.check(this.name, {method: frame.method, ...request});
     else if (record.resourceId) assertResourceHistory({store: this.store, root: this.root, origin: record.origin,
@@ -183,7 +207,7 @@ export class ResourceOperationScope {
       if (transfer) {
         let body; try { body = JSON.parse(request.body.toString('utf8')); } catch { fail('resource_outside_operation'); }
         const query = request.url.searchParams;
-        const required = { type: 'bitable', old_owner_perm: 'edit' };
+        const required = { type: rule?.objectKind === 'document' ? 'docx' : 'bitable', old_owner_perm: 'edit' };
         // Official CLI 1.0.69 omits false boolean flags. The provider's
         // documented defaults are false; omission has the same safe meaning.
         // Keep explicit edit mandatory (the provider defaults to full_access).
@@ -194,8 +218,14 @@ export class ResourceOperationScope {
           || [...query.keys()].some(key => ![...Object.keys(required), ...defaultFalse, 'need_notification'].includes(key))
           || query.getAll('need_notification').length > 1) fail('resource_outside_operation');
       } else {
-        if (!rule || !token(record.resourceId) || !request.url.pathname.startsWith(`${rule.collection}/${record.resourceId}/`)) fail('resource_outside_operation');
-        const segments = request.url.pathname.slice(`${rule.collection}/${record.resourceId}/`.length).split('/');
+        if (rule?.objectKind === 'document') {
+          const target = larkResourceTarget(this.rules, frame.method, request.url.pathname);
+          if (!target || target.rule.objectKind !== 'document' || target.id !== record.resourceId) fail('resource_outside_operation');
+          return false;
+        }
+        const prefix = `${rule?.collection}/${record.resourceId}`;
+        if (!rule || !token(record.resourceId) || !(request.url.pathname === prefix || request.url.pathname.startsWith(prefix + '/'))) fail('resource_outside_operation');
+        const segments = request.url.pathname === prefix ? [] : request.url.pathname.slice(prefix.length + 1).split('/');
         if (segments.some(segment => !token(segment)) || !rule.within(frame.method, segments)) fail('resource_outside_operation');
         if (record.continuation && (segments.length < 2 || !record.continuation.tableIds.includes(segments[1]))) fail('resource_outside_operation');
       }
@@ -213,8 +243,8 @@ export class ResourceOperationScope {
     if (this.readCalls.has(frame.callId)) return { allowed: true, capture: false };
     return this.acknowledgeForChannel(frame, this.channelId);
   }
-  acknowledgeForChannel(frame, channelId) {
-    return this.locked(() => {
+  acknowledgeForChannel(frame, channelId, hostAuthorized = false) {
+    const outcome = this.locked(() => {
       const record = this.read();
       const bytes = Buffer.from(frame.body || '', 'base64');
       if (record && !record.pending) {
@@ -252,7 +282,7 @@ export class ResourceOperationScope {
       }
       if (record.pending.root) {
         const rule = this.rules.find(rule => rule.kind === record.rule);
-        const ids = rule.responseIds.map(key => ack.data?.[key]).filter(value => value !== undefined);
+        const ids = rule.responseIds.map(key => key.split('.').reduce((value, part) => value?.[part], ack.data)).filter(value => value !== undefined);
         if (!ids.length || ids.some(id => !token(id) || id !== ids[0])) {
           this.save({ ...record, state: 'unknown', lastAckFailure: {
             category: 'resource_identity', observedAt: Date.now(), httpStatus: frame.status, providerCode: 0,
@@ -271,6 +301,7 @@ export class ResourceOperationScope {
       if (existsSync(proofPath)) {
         if (readPrivateFile(this.root, proofName, 12 * 1024 * 1024).toString('utf8') !== signedProof) fail('outcome_unknown');
       } else this.store.atomicWrite(proofPath, signedProof, true);
+      if (this.objects && !hostAuthorized) return {hostRequest: this.objectRequest('objects.ack', record, {code: 0, objectId: record.resourceId})};
       const pending = record.pending;
       record.receipts.push({ callId: frame.callId, channelId, intentHash: pending.intentHash, intent: pending.intent,
         reservation: pending.reservation, sha256: sha(bytes), proofName });
@@ -279,6 +310,12 @@ export class ResourceOperationScope {
       this.save(record);
       this.budget.release(pending.reservation, { operationId: record.operationId, ...pending });
       return { allowed: true, capture: false };
+    });
+    if (!outcome.hostRequest) return outcome;
+    return this.objects(outcome.hostRequest).then(allowed => {
+      this.check();
+      if (allowed !== true) fail('resource_registration_required');
+      return this.acknowledgeForChannel(frame, channelId, true);
     });
   }
   recoverTerminalReservations(record) {
@@ -326,7 +363,7 @@ export class ResourceOperationScope {
       || JSON.stringify(core.intent) !== JSON.stringify(pending.intent)) fail('resource_ack_required');
     // Local proof repair does not dispatch a request or accept a new channel's
     // claim about an old response. Only the signed, already stored evidence.
-    this.acknowledgeForChannel({ callId: core.callId, status: core.status, body: core.body }, core.channelId);
-    return true;
+    const result = this.acknowledgeForChannel({ callId: core.callId, status: core.status, body: core.body }, core.channelId);
+    return result && typeof result.then === 'function' ? result.then(() => true) : true;
   }
 }

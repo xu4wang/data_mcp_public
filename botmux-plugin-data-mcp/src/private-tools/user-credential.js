@@ -23,6 +23,7 @@ export async function loadBotmuxUserDependencies(config) {
 // Only the explicitly configured trusted helper loads installed host libraries.
 // No token file scan, legacy user selection, owner fallback or machine login.
 export async function openBotmuxUserLease(config, caller, deadlineMs, deps, now = Date.now, signal) {
+  caller = Object.freeze({...caller});
   if (!shape(caller?.appId, 'cli_') || !shape(caller?.openId, 'ou_') || !shape(caller?.unionId, 'on_')
     || !shape(caller?.turnId, 'om_') || typeof caller.sessionId !== 'string' || !caller.sessionId
     || !config.allowedAppIds.includes(caller.appId) || !Number.isFinite(deadlineMs) || deadlineMs <= now()) throw fail('identity_required');
@@ -76,8 +77,21 @@ export async function openBotmuxUserLease(config, caller, deadlineMs, deps, now 
   assertAuthority();
   const operationAuthority = typeof deps.confirm === 'function' ? async input => {
     assertAuthority();
-    if (!input || !['check', 'confirm'].includes(input.action)) throw fail('invalid_request');
-    const allowed = await deps.confirm({ ...input, caller: { appId: caller.appId, sessionId: caller.sessionId,
+    if (!input || !['check', 'confirm', 'objects.begin', 'objects.ack'].includes(input.action)) throw fail('invalid_request');
+    const fields = ['action', 'operationId', 'revision', 'resourceIdentity', 'command', 'method', 'url', 'body', 'intentHash', 'object', 'providerAck'];
+    if (input.action.startsWith('objects.')) {
+      if (Object.keys(input).some(key => !fields.includes(key))) throw fail('invalid_request');
+      if (input.resourceIdentity !== mode || input.body !== '' || !/^[a-f0-9]{64}$/.test(input.intentHash || '')
+        || typeof input.operationId !== 'string' || !/^[A-Za-z0-9_-]{4,200}$/.test(input.operationId)) throw fail('invalid_request');
+      if (input.object && (Object.keys(input.object).some(key => !['kind', 'id'].includes(key))
+        || !['document', 'base'].includes(input.object.kind) || !/^[A-Za-z0-9_-]{4,200}$/.test(input.object.id || ''))) throw fail('invalid_request');
+      if (input.action === 'objects.ack' && (!input.object || input.providerAck?.code !== 0
+        || input.providerAck.objectId !== input.object.id
+        || Object.keys(input.providerAck).some(key => !['code', 'objectId'].includes(key)))) throw fail('invalid_request');
+      if (input.action === 'objects.begin' && input.providerAck !== undefined) throw fail('invalid_request');
+    }
+    const request = Object.fromEntries(fields.filter(key => input[key] !== undefined).map(key => [key, input[key]]));
+    const allowed = await deps.confirm({ ...request, caller: { appId: caller.appId, sessionId: caller.sessionId,
       openId: caller.openId, unionId: caller.unionId, turnId: caller.turnId }, deadlineMs: expiry }, signal);
     assertAuthority();
     if (typeof allowed !== 'boolean') throw fail('confirmation_unavailable');

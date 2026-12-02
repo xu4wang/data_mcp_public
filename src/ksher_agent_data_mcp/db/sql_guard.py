@@ -694,7 +694,7 @@ def _query_tables(expression: exp.Expression) -> tuple[list[str], list[Validatio
     unsupported_functions: list[str] = []
 
     for table in expression.find_all(exp.Table):
-        if not table.name:
+        if not isinstance(table.this, exp.Identifier) or not table.name:
             unsupported_functions.append(table.sql())
             continue
         if not table.db and table.name.lower() in cte_names:

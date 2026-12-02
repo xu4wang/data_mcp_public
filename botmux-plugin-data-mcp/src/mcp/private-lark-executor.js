@@ -177,7 +177,7 @@ async function executePrivateLarkTool(input) {
       const scope = input.createResourceScope({ channelId: createHash('sha256').update(nonce).digest('hex'),
         assertAuthority: input.assertResourceAuthority ?? input.assertAuthority,
         assertLive: identity.assertLiveAuthority, approve: identity.confirmOperation });
-      scope.recoverStoredAcknowledgement();
+      await scope.recoverStoredAcknowledgement();
       resourceControl = createNativeLarkControl({ nonce, scope, check: input.assertResourceAuthority ?? input.assertAuthority,
         deadlineMs: Math.min(request.deadlineMs, identity.expiresAt),diagnostic:input.diagnostic });
       Object.assign(env, { DATA_MCP_TOOL_CONTROL_FD: '3', DATA_MCP_TOOL_CONTROL_NONCE: nonce,

@@ -27,7 +27,7 @@ export function createNativeLarkControl({ nonce, scope, check, deadlineMs, diagn
         || Object.keys(frame).some(key => !allowed.includes(key))) throw new Error('protected_tool_control_protocol');
       operation=frame.kind==='begin'?controlOperation(frame):undefined;
       stage=frame.kind==='begin'?'resource_begin':'resource_ack';
-      const result = frame.kind === 'begin' ? await scope.begin(frame) : scope.acknowledge(frame);
+      const result = frame.kind === 'begin' ? await scope.begin(frame) : await scope.acknowledge(frame);
       // Persisting an ACK is useful evidence, but cannot renew execution
       // authority after revocation or after the absolute deadline.
       stage='authority';

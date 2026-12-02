@@ -19,7 +19,12 @@ const service=createServer((req,res)=>{let data='';req.on('data',b=>data+=b);req
  const body=JSON.parse(data);requests.push(body);
  if(body.sql==='SELECT refused'){res.writeHead(403,{'content-type':'application/json'});res.end(JSON.stringify({error_code:'PRIVATE_UPSTREAM_DETAIL',message:'PRIVATE_UPSTREAM_DETAIL'}));return;}
  res.writeHead(200,{'content-type':'application/json'});
- if(req.url==='/validate'){res.end(JSON.stringify({status:'success',query_plan_id:'qplan_modes',normalized_sql:body.sql}));return;}
+ if(req.url==='/validate'){
+  if(body.sql==='SELECT private_failure'){
+   res.end(JSON.stringify({status:'validation_error',error_code:'PRIVATE_DB_CODE',issues:[{code:'unclassified_driver_error',message:'PRIVATE_DB_ERROR',suggested_action:'PRIVATE_DB_HINT'}]}));return;
+  }
+  res.end(JSON.stringify({status:'success',query_plan_id:'qplan_modes',normalized_sql:body.sql,columns:['PRIVATE_DYNAMIC_ALIAS'],sample_rows:[{secret:row}],row_count:42,elapsed_ms:99}));return;
+ }
  if(req.url==='/run'){runs++;res.end(JSON.stringify({status:'success',query_id:'q_modes',columns,rows:[{synthetic_value:row}],row_count:1,truncated:false,truncation_uncertain:false,result_context:canonicalContext(columns)}));return;}
  models++;res.writeHead(500);res.end(JSON.stringify({error:'unexpected_processing_request'}));
  });});
@@ -28,15 +33,16 @@ const base=`http://127.0.0.1:${service.address().port}`,fake=installFakeBotmux(r
 const host=join(root,'host.env');writeFileSync(host,'DATA_MCP_RESULT_BINDING_HMAC_KEY=synthetic_modes_binding_0123456789abcdef',{mode:0o600});
 const caller={requestUserOpenId:'ou_modes',requestUserUnionId:'on_modes',requestLarkAppId:'cli_synthetic',senderType:'user',turnId:'om_modes'};
 const children=[];
-function start(mode){
+function start(mode, extraEnv = {}){
  const env=fake.env();for(const k of Object.keys(env))if(k.startsWith('DATA_MCP_')||k==='KSHER_AGENT_DATA_MCP_ENV_FILE')delete env[k];
  Object.assign(env,{BOTMUX_SESSION_ID:`mode_${mode??'default'}`,BOTMUX_PLUGIN_HOME:join(root,`home_${mode??'default'}`),KSHER_AGENT_DATA_MCP_ENV_FILE:host,DATA_MCP_SERVICE_SOCKET_PATH:'disabled',DATA_MCP_VALIDATE_SQL_ENDPOINT:`${base}/validate`,DATA_MCP_RUN_QUERY_ENDPOINT:`${base}/run`,FAKE_BOTMUX_LOG:join(root,'sends.jsonl')});
  if(mode!==undefined)env.DATA_MCP_MODEL_MODE=mode;
+ Object.assign(env, extraEnv);
  const child=spawn(process.execPath,[process.env.DATA_MCP_TEST_SERVER_ENTRY||join(pluginRoot,'dist/mcp/server.js')],{cwd:pluginRoot,env,stdio:['pipe','pipe','pipe']});children.push(child);
  let seq=0,buffer='',stderr='';const pending=new Map();child.stderr.on('data',b=>stderr+=b);
  child.stdout.on('data',b=>{buffer+=b;for(;;){const i=buffer.indexOf('\n');if(i<0)break;const v=JSON.parse(buffer.slice(0,i));buffer=buffer.slice(i+1);pending.get(v.id)?.(v);pending.delete(v.id);}});
  const ended=new Promise(r=>child.once('close',code=>r({code,stderr})));
- return {async rpc(method,params={}){const id=++seq;const result=new Promise((r,j)=>{const timer=setTimeout(()=>j(new Error('synthetic_mode_rpc_timeout')),10000);pending.set(id,v=>{clearTimeout(timer);r(v);});});child.stdin.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n');return result;},async call(name,args={},identity=caller){return this.rpc('tools/call',{name,arguments:args,_meta:{botmuxTrustedCaller:identity}});},async close(){child.stdin.end();assert.equal((await ended).code,0);}};
+ return {async rpc(method,params={}){const id=++seq;const result=new Promise((r,j)=>{const timer=setTimeout(()=>j(new Error('synthetic_mode_rpc_timeout')),10000);pending.set(id,v=>{clearTimeout(timer);r(v);});});child.stdin.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n');return result;},async call(name,args={},identity=caller){return this.rpc('tools/call',{name,arguments:args,_meta:{botmuxTrustedCaller:identity}});},async close(){child.stdin.end();const exit=await ended;assert.equal(exit.code,0);for(const marker of [row,'PRIVATE_DB_ERROR','PRIVATE_DYNAMIC_ALIAS'])assert(!exit.stderr.includes(marker));}};
 }
 const payload=r=>JSON.parse(r.result.content[0].text);
 try{
@@ -63,6 +69,30 @@ try{
  assert.equal(payload(await p.call('data_mcp_identity_probe')).modelMode,'dual');
  const before=runs;const denied=await p.call('run_query_for_user',{sql:'SELECT synthetic_value FROM synthetic.events',query_plan_id:'qplan_modes'});assert(JSON.stringify(denied).includes('isolated_delivery_required'));assert.equal(runs,before);assert(!JSON.stringify(denied).includes(row));
  assert.equal(payload(await p.call('inspect_registered_resources_for_user')).error_code,'resource_inspection_channel_unavailable');assert.equal(payload(await p.call('inspect_registered_resources_for_user',{base_id:'foreign'})).error_code,'invalid_resource_inspection_request');assert.equal(runs,before);assert.equal(models,0);await p.close();
+ const capable={...caller,hostCapabilities:['result_delivery_receipt_only_v1']};
+ const mixed=start('dual');
+ const [protectedValidation,legacyValidation]=await Promise.all([
+  mixed.call('validate_sql_for_user',{sql:'SELECT synthetic_value FROM synthetic.events'},capable),
+  mixed.call('validate_sql_for_user',{sql:'SELECT synthetic_value FROM synthetic.events'}),
+ ]);
+ assert.deepEqual(payload(protectedValidation),{status:'success',query_plan_id:'qplan_modes'});
+ assert.deepEqual(payload(legacyValidation).columns,['PRIVATE_DYNAMIC_ALIAS']);
+ assert.equal(payload(legacyValidation).normalized_sql,'SELECT synthetic_value FROM synthetic.events');
+ assert.deepEqual(payload(await mixed.call('validate_sql_for_user',{sql:'SELECT private_failure'},capable)),{status:'validation_error'});
+ assert.deepEqual(payload(await mixed.call('validate_sql_for_user',{sql:'SELECT refused'},capable)),{status:'validation_error'});
+ for(const tool of ['continue_query_result_for_user','get_query_delivery_status_for_user','inspect_registered_resources_for_user','run_query_for_user']){
+  assert.deepEqual(payload(await mixed.call(tool,{},capable)),{status:'unknown'});
+ }
+ await mixed.close();
+ const legacy=start('dual',{DATA_MCP_RESULT_DELIVERY_READ_POLICY:'legacy'});
+ assert.deepEqual(payload(await legacy.call('validate_sql_for_user',{sql:'SELECT synthetic_value FROM synthetic.events'},capable)).columns,['PRIVATE_DYNAMIC_ALIAS']);
+ await legacy.close();
+ const singleProtected=start('single',{DATA_MCP_RESULT_DELIVERY_READ_POLICY:'receipt-only'});
+ assert.deepEqual(payload(await singleProtected.call('validate_sql_for_user',{sql:'SELECT synthetic_value FROM synthetic.events'},capable)).columns,['PRIVATE_DYNAMIC_ALIAS']);
+ await singleProtected.close();
+ const required=start('dual',{DATA_MCP_RESULT_DELIVERY_READ_POLICY:'receipt-only'});
+ assert.deepEqual(payload(await required.call('validate_sql_for_user',{sql:'SELECT synthetic_value FROM synthetic.events'})),{status:'success',query_plan_id:'qplan_modes'});
+ await required.close();
  const invalid=start('invalid');const invalidReply=await invalid.call('data_mcp_identity_probe');assert(JSON.stringify(invalidReply).includes('data_mcp_model_mode_invalid'));await invalid.close();
  console.log('mode routing validation passed: default/explicit single, opt-in dual, tool registration, raw-result isolation, trusted identity and invalid mode; model processing not exercised');
 }finally{for(const c of children)c.kill();service.closeAllConnections();await new Promise(r=>service.close(r));rmSync(root,{recursive:true,force:true});}

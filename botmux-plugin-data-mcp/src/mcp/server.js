@@ -1,4 +1,6 @@
 import { privateToolForCurrentCall, runPrivateToolCall, cancelPrivateToolCall } from './private-lark-tools.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { receiptOnlyEnabled, receiptOnlyToolResult } from './receipt-only-egress.js';
 import { resultExternalToolPolicy } from './external-tool-policy.js';
 import {storageFailureCode} from './storage-outcome.js';
 import {followupProcessingFailure} from './followup-processing-failure.js';
@@ -41,6 +43,7 @@ const stagedOutboundArtifacts = new Set();
 const directDeliveryQueues = new Map();
 let hostEnvCache;
 let packageVersionCache;
+const modelEgressContext = new AsyncLocalStorage();
 
 function assertNoSensitiveProcessEnv(env = process.env) {
   if (SENSITIVE_PROCESS_ENV_KEYS.some(key => Object.hasOwn(env, key))) {
@@ -98,7 +101,9 @@ function send(message) {
 }
 
 function ok(id, result) {
-  send({ jsonrpc: '2.0', id, result });
+  const context = modelEgressContext.getStore();
+  send({ jsonrpc: '2.0', id, result: context?.protected
+    ? receiptOnlyToolResult(context.name, result) : result });
 }
 
 function error(id, code, message, data) {
@@ -2176,7 +2181,14 @@ input.on('line', (line) => {
     return;
   }
   if (request.method === 'tools/call') {
-    runPrivateToolCall(request, () => handleToolCall(request)).catch((err) => {
+    const caller = trustedCallerFrom(request);
+    let protectedEgress = false;
+    try {
+      protectedEgress = receiptOnlyEnabled(dataMcpModelMode(), caller,
+        nonBlankProcessEnv('DATA_MCP_RESULT_DELIVERY_READ_POLICY'));
+    } catch {}
+    modelEgressContext.run({ protected: protectedEgress, name: request.params?.name }, () =>
+      runPrivateToolCall(request, () => handleToolCall(request))).catch((err) => {
       error(
         request.id,
         -32000,
