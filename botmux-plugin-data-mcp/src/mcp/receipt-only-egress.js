@@ -4,6 +4,10 @@ const CATALOG_TOOLS = new Set([
 const SAFE_STATUSES = new Set([
   'submitted', 'pending', 'delivered', 'failed', 'unknown', 'host_status_required',
 ]);
+const SUBMISSION_TOOLS = new Set([
+  'run_query_for_user', 'deliver_query_result_for_user', 'continue_query_result_for_user',
+  'get_query_delivery_status_for_user', 'inspect_registered_resources_for_user',
+]);
 
 function catalogFields(value, fields) {
   return Object.fromEntries(fields.flatMap(key => typeof value?.[key] === 'string'
@@ -32,6 +36,7 @@ export function receiptOnlyEnabled(modelMode, caller, policy = '') {
 }
 
 export function receiptOnlyPayload(name, body) {
+  if (SUBMISSION_TOOLS.has(name)) return { status: 'submitted' };
   if (name === 'validate_sql_for_user') {
     return body?.status === 'success' && typeof body.query_plan_id === 'string'
       ? { status: 'success', query_plan_id: body.query_plan_id }

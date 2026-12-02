@@ -77,18 +77,27 @@ try{
  ]);
  assert.deepEqual(payload(protectedValidation),{status:'success',query_plan_id:'qplan_modes'});
  assert.deepEqual(payload(legacyValidation).columns,['PRIVATE_DYNAMIC_ALIAS']);
+ assert.deepEqual(requests.slice(-2).map(body=>body.receipt_only).sort(),[false,true]);
+ await mixed.call('validate_sql_for_user',{sql:'SELECT synthetic_value FROM synthetic.events',receipt_only:false},capable);
+ assert.equal(requests.at(-1).receipt_only,true);
+ await mixed.call('validate_sql_for_user',{sql:'SELECT synthetic_value FROM synthetic.events',receipt_only:true});
+ assert.equal(requests.at(-1).receipt_only,false);
  assert.equal(payload(legacyValidation).normalized_sql,'SELECT synthetic_value FROM synthetic.events');
  assert.deepEqual(payload(await mixed.call('validate_sql_for_user',{sql:'SELECT private_failure'},capable)),{status:'validation_error'});
  assert.deepEqual(payload(await mixed.call('validate_sql_for_user',{sql:'SELECT refused'},capable)),{status:'validation_error'});
  for(const tool of ['continue_query_result_for_user','get_query_delivery_status_for_user','inspect_registered_resources_for_user','run_query_for_user']){
-  assert.deepEqual(payload(await mixed.call(tool,{},capable)),{status:'unknown'});
+  const reply=await mixed.call(tool,{},capable);
+  assert.deepEqual(payload(reply),{status:'submitted'});
+  if(tool==='continue_query_result_for_user')assert.equal(reply.result._meta.botmuxHostDelivery.readPolicy,'receipt-only');
  }
  await mixed.close();
  const legacy=start('dual',{DATA_MCP_RESULT_DELIVERY_READ_POLICY:'legacy'});
  assert.deepEqual(payload(await legacy.call('validate_sql_for_user',{sql:'SELECT synthetic_value FROM synthetic.events'},capable)).columns,['PRIVATE_DYNAMIC_ALIAS']);
+ assert.equal(requests.at(-1).receipt_only,false);
  await legacy.close();
  const singleProtected=start('single',{DATA_MCP_RESULT_DELIVERY_READ_POLICY:'receipt-only'});
  assert.deepEqual(payload(await singleProtected.call('validate_sql_for_user',{sql:'SELECT synthetic_value FROM synthetic.events'},capable)).columns,['PRIVATE_DYNAMIC_ALIAS']);
+ assert.equal(requests.at(-1).receipt_only,false);
  await singleProtected.close();
  const required=start('dual',{DATA_MCP_RESULT_DELIVERY_READ_POLICY:'receipt-only'});
  assert.deepEqual(payload(await required.call('validate_sql_for_user',{sql:'SELECT synthetic_value FROM synthetic.events'})),{status:'success',query_plan_id:'qplan_modes'});

@@ -1320,8 +1320,18 @@ function directReplyFailure(error) {
   };
 }
 
+function protectedFailureDelivery(caller) {
+  return prepareHostResultDelivery(caller, {
+    schemaVersion: 1,
+    deliveryId: `data-result-error-${randomUUID()}`,
+    markdown: '数据操作未完成，请稍后重试。',
+    responseKind: 'final',
+  }, nonBlankProcessEnv('BOTMUX_PLUGIN_HOME'));
+}
+
 async function sendPreparedDirectReply(caller, prepared) {
-  if (prepared.error) return prepared.error;
+  if (prepared.error) return modelEgressContext.getStore()?.protected
+    ? protectedFailureDelivery(caller) : prepared.error;
   const paths = Array.isArray(prepared.delivery?.files)
     ? prepared.delivery.files.map(file => file?.path).filter(Boolean)
     : [];
@@ -1641,7 +1651,10 @@ async function callDataMcpService(kind, caller, args, runtimeConfig) {
     caller_captured_at: caller.capturedAt ?? null,
     sql,
     datasource,
-    ...(kind === 'validate' ? { execution_mode: executionMode } : {}),
+    ...(kind === 'validate' ? {
+      execution_mode: executionMode,
+      receipt_only: modelEgressContext.getStore()?.protected === true,
+    } : {}),
     ...(kind === 'validate' && typeof args.repair_chain_id === 'string' && args.repair_chain_id.trim()
       ? { repair_chain_id: args.repair_chain_id.trim() }
       : {}),
@@ -2187,14 +2200,20 @@ input.on('line', (line) => {
       protectedEgress = receiptOnlyEnabled(dataMcpModelMode(), caller,
         nonBlankProcessEnv('DATA_MCP_RESULT_DELIVERY_READ_POLICY'));
     } catch {}
-    modelEgressContext.run({ protected: protectedEgress, name: request.params?.name }, () =>
-      runPrivateToolCall(request, () => handleToolCall(request))).catch((err) => {
-      error(
-        request.id,
-        -32000,
-        'data_mcp_plugin_error',
-        'internal_error',
-      );
+    modelEgressContext.run({ protected: protectedEgress, name: request.params?.name }, async () => {
+      try {
+        await runPrivateToolCall(request, () => handleToolCall(request));
+      } catch {
+        if (protectedEgress && ['deliver_query_result_for_user', 'continue_query_result_for_user'].includes(request.params?.name)) {
+          try { ok(request.id, protectedFailureDelivery(caller)); return; } catch {}
+        }
+        error(
+          request.id,
+          -32000,
+          'data_mcp_plugin_error',
+          'internal_error',
+        );
+      }
     });
     return;
   }

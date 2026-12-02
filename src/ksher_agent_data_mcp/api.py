@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 import uvicorn
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from ksher_agent_data_mcp import __version__
 from ksher_agent_data_mcp.config import get_settings
@@ -52,6 +52,7 @@ class AgentSqlRequestBase(BaseModel):
 class AgentSqlValidationRequest(AgentSqlRequestBase):
     repair_chain_id: str | None = None
     execution_mode: Literal["single", "compare"] = "single"
+    receipt_only: StrictBool = False
 
 
 class AgentSqlRequest(AgentSqlRequestBase):
@@ -235,6 +236,7 @@ def agent_validate_sql(request: AgentSqlValidationRequest) -> dict[str, Any]:
         audit_context=request.audit_context(),
         repair_chain_id=request.repair_chain_id,
         execution_mode=request.execution_mode,
+        receipt_only=request.receipt_only,
     )
 
 

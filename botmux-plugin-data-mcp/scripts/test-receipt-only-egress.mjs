@@ -15,9 +15,16 @@ const payload = body => ({ content: [{ type: 'text', text: JSON.stringify(body) 
 const publicBody = (name, body) => JSON.parse(receiptOnlyToolResult(name, payload(body)).content[0].text);
 const resultTools = ['deliver_query_result_for_user', 'continue_query_result_for_user',
   'get_query_delivery_status_for_user', 'inspect_registered_resources_for_user',
-  'run_query_for_user', 'inspect_ck_resources_by_subject', 'inspect_ck_subjects_by_table',
-  'audit_ck_default_role_baseline', 'refresh_metadata_snapshot'];
+  'run_query_for_user'];
 for (const name of resultTools) {
+  for (const status of ['success', 'failed', 'timeout', 'empty', 'sql_error', 'host_status_required']) {
+    assert.equal(JSON.stringify(receiptOnlyToolResult(name, payload({ status, deliveryId,
+      messageId: 'om_safe', rows: ['PRIVATE_ROW'], row_count: status === 'empty' ? 0 : 42,
+      error_code: 'PRIVATE_DB_ERROR' }))), JSON.stringify(payload({ status: 'submitted' })));
+  }
+}
+for (const name of ['inspect_ck_resources_by_subject', 'inspect_ck_subjects_by_table',
+  'audit_ck_default_role_baseline', 'refresh_metadata_snapshot']) {
   for (const row_count of [0, 1, 987654321]) {
     const body = { status: 'host_status_required', deliveryId, pluginId: 'data-mcp',
       row_count, rows: [{ secret: 'PRIVATE_ROW' }], columns: ['PRIVATE_ALIAS'],
@@ -35,7 +42,7 @@ for (const name of resultTools) {
 assert.deepEqual(receiptOnlyPayload('get_query_delivery_status_for_user', {
   status: 'delivered', deliveryId, messageId: 'om_safe', attachmentMessageIds: ['om_file'],
   attachmentCount: 1, analysis: { chunk_count: 42 }, observedAt: 'PRIVATE_TIME',
-}), { status: 'delivered', deliveryId, messageId: 'om_safe', attachmentMessageIds: ['om_file'] });
+}), { status: 'submitted' });
 for (const status of ['success', 'validation_error']) {
   const body = { status, query_plan_id: 'qplan_synthetic', normalized_sql: 'PRIVATE_DYNAMIC_SQL',
     columns: ['PRIVATE_ALIAS'], tables: ['PRIVATE_TABLE'], sample_rows: [{ value: 'PRIVATE_ROW' }],
@@ -57,5 +64,5 @@ const envelope = { ...payload({ status: 'submitted', deliveryId, rows: ['PRIVATE
   _meta: { botmuxHostDelivery: { markdown: 'PRIVATE_HOST_CUSTODY_CONTENT', readPolicy: 'receipt-only' } } };
 const filtered = receiptOnlyToolResult('deliver_query_result_for_user', envelope);
 assert.strictEqual(filtered._meta.botmuxHostDelivery, envelope._meta.botmuxHostDelivery);
-assert.deepEqual(JSON.parse(filtered.content[0].text), { status: 'submitted', deliveryId });
+assert.deepEqual(JSON.parse(filtered.content[0].text), { status: 'submitted' });
 console.log('receipt-only egress behavior tests passed');

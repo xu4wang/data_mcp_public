@@ -463,6 +463,7 @@ class DataMcpService:
         audit_context: AuditContext | None = None,
         repair_chain_id: str | None = None,
         execution_mode: str = EXECUTION_MODE_SINGLE,
+        receipt_only: bool = False,
     ) -> dict[str, Any]:
         user_or_error = self._build_user_context(
             request_user_union_id=request_user_union_id,
@@ -564,6 +565,7 @@ class DataMcpService:
             datasource,
             credential=credential,
             max_rows=self._query_max_rows(audit_context),
+            **({"receipt_only": True} if receipt_only else {}),
         )
         audit_logger.emit(
             AuditEvent(
