@@ -87,6 +87,12 @@ try {
   }
   const unsafe = setup(); rmSync(unsafe.body.file.path); symlinkSync(workbook, unsafe.body.file.path);
   assert(!(await prepareQueryExcelExport(unsafe.input))._meta.botmuxHostDelivery.files);
+  const missingProtectedCapability = setup();
+  const beforeProtectedRefusal = runs;
+  const protectedRefusal = await prepareQueryExcelExport({ ...missingProtectedCapability.input, protectedDelivery: true });
+  assert.equal(JSON.parse(protectedRefusal.content[0].text).error_code, 'export_host_identity_required');
+  assert.equal(protectedRefusal._meta, undefined);
+  assert.equal(runs, beforeProtectedRefusal);
   const protectedInput = setup();
   const protectedResult = await prepareQueryExcelExport({ ...protectedInput.input, protectedDelivery: true, caller: { ...caller, hostCapabilities: [...caller.hostCapabilities, 'result_delivery_receipt_only_v1'] } });
   assert.equal(protectedResult._meta.botmuxHostDelivery.readPolicy, 'receipt-only'); safeContent(protectedResult);
