@@ -131,6 +131,16 @@ if (process.argv[2] === '--restart') {
       assert(!JSON.stringify(result.content).includes(canary));
     });
 
+    await check('protected output cannot hand an agent a readable file', async () => {
+      const test = setup();
+      const result = await prepareQueryExcelExport({ ...test.input, protectedDelivery: true,
+        caller: { ...test.input.caller, hostCapabilities: ['result_delivery_v1', 'result_delivery_receipt_only_v1'] } });
+      failed(result);
+      assert.equal(decode(result).error_code, 'export_host_identity_required');
+      assert.equal(test.calls(), 0);
+      noStaged(test);
+    });
+
     const schedule = { callerSource: 'schedule_creator', taskId: 'task_adversarial',
       turnId: 'schedule:task_adversarial:turn_1', senderType: 'bot' };
     await check('trusted schedule creator receipt binds exact task/source/turn', async () => {
@@ -412,6 +422,19 @@ if (process.argv[2] === '--restart') {
     });
 
     const guardProbes = [
+      {
+        name: 'protected agent handoff refusal',
+        remove: ' || (agentHandoff && protectedDelivery)',
+        probes: [async prepare => {
+          const test = setup();
+          const result = await prepare({ ...test.input, protectedDelivery: true,
+            caller: { ...test.input.caller, hostCapabilities: ['result_delivery_v1', 'result_delivery_receipt_only_v1'] } });
+          failed(result);
+          assert.equal(decode(result).error_code, 'export_host_identity_required');
+          assert.equal(test.calls(), 0);
+          noStaged(test);
+        }],
+      },
       {
         name: 'scheduled sender enum',
         remove: "    && ['user', 'bot'].includes(caller.senderType)\n",
