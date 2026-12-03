@@ -39,7 +39,7 @@ Data MCP 的只读 SQL guard、本人账号解析、权限探测和查询链路�
 | `channel` | `bot`、`web`、`agent`、`schedule`，可带 `.trial` |
 | `iat` / `exp` | 短时凭证；默认最大寿命 300 秒，时钟偏差默认 30 秒 |
 | `jti` | 每张凭证独立；Data MCP 持久化后仅允许消费一次 |
-| `call_index` / `call_count` | 1-based，`call_count` 为 1–20 |
+| `call_index` / `call_count` | 1-based，`call_count` 为 1–80 |
 
 Data MCP 不要求 token 按序消费，也不要求全部用完；每张 token 各自最多使用一次。
 同一请求中先持久化消费 `jti` 和审计记录，再执行 validate→run。SQL 原文在两步间
