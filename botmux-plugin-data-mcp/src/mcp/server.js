@@ -1808,6 +1808,8 @@ async function handleToolCall(request) {
       pluginHome: nonBlankProcessEnv('BOTMUX_PLUGIN_HOME'),
       exportRoot: runtimeConfig.value('DATA_MCP_EXPORT_OUTBOX_DIR'),
       protectedDelivery: modelEgressContext.getStore()?.protected === true,
+      handoff: modelMode === 'single' ? 'agent' : 'host',
+      agentAttachmentsRoot: runtimeConfig.value('DATA_MCP_EXPORT_AGENT_ATTACHMENTS_DIR'),
       execute: () => callDataMcpService('export', caller, args, runtimeConfig),
     });
     ok(request.id, result);
@@ -2063,7 +2065,7 @@ function toolSchemas() {
     },
     {
       name: 'export_query_to_excel_file',
-      description: 'Export approved SQL directly to Excel via the existing service and trusted host delivery. Validate first and pass the exact SQL and query_plan_id. No rows or sample rows enter model context. The host receipt contains only delivered/deliveryId/fileCount/messageIds, not row counts: say 行数见文件卡片 and never invent statistics. Files above 8MiB fail; narrow or split the query and validate each part. Pending/unknown delivery must not be automatically repeated.',
+      description: 'Export approved SQL to Excel without returning data rows. Validate first and pass exact SQL and query_plan_id. In single mode, returns only status/path/filename/row_count/bytes for an agent-readable local file; send it to this conversation with botmux send --files <path>, report exact statistics, and do not claim sent before send succeeds. Trusted schedule_creator exports use the task creator identity and current task conversation. In dual mode, use existing trusted host delivery; its receipt has no statistics: say 行数见文件卡片. Files above 8MiB fail; narrow or split and validate each batch. Never automatically repeat unknown execution or send.',
       inputSchema: { type: 'object', properties: {
         sql: { type: 'string' }, datasource: { type: 'string', enum: datasourceIds, default: defaultDatasource },
         query_plan_id: { type: 'string' }, filename: { type: 'string', maxLength: 180 },
