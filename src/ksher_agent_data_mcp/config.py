@@ -37,7 +37,7 @@ class Settings(BaseSettings):
         default=3, alias="QUERY_REPAIR_MAX_FAILURES", ge=1, le=10
     )
     query_plan_ttl_seconds: int = Field(
-        default=5 * 60,
+        default=10 * 60,
         alias="DATA_MCP_QUERY_PLAN_TTL_SECONDS",
         ge=60,
         le=15 * 60,

@@ -332,6 +332,22 @@ def test_tchouse_c_sql_error_is_classified_for_repair(monkeypatch) -> None:
     assert result.retryable is True
 
 
+def test_tchouse_c_row_overflow_numeric_code_fails_without_rows(monkeypatch):
+    def fail(*args, **kwargs):
+        raise HTTPError(
+            url="http://clickhouse/", code=500, msg="failure", hdrs=None,
+            fp=BytesIO(b"Code: 396. DB::Exception: Result limit exceeded"),
+        )
+
+    monkeypatch.setattr(query_executor, "execute_clickhouse_json", fail)
+    result = TChouseCQueryExecutor(Settings()).run(_credential(), "SELECT 1", 30)
+    assert result.error_code == "query_result_row_limit_exceeded"
+    assert result.result_class == ResultClass.INCONCLUSIVE
+    assert result.retryable is False
+    assert result.rows == []
+    assert result.row_count == 0
+
+
 def test_tchouse_c_resource_limit_errors_are_inconclusive_and_not_repairable(
     monkeypatch,
 ) -> None:
@@ -340,6 +356,7 @@ def test_tchouse_c_resource_limit_errors_are_inconclusive_and_not_repairable(
         "QUERY_WAS_CANCELLED",
         "TIMEOUT_EXCEEDED",
         "TOO_MANY_ROWS_OR_BYTES",
+        "TOO_MANY_ROWS",
     ):
         def fake_execute_clickhouse_json(
             target,
@@ -370,6 +387,11 @@ def test_tchouse_c_resource_limit_errors_are_inconclusive_and_not_repairable(
         result = TChouseCQueryExecutor(Settings()).run(_credential(), "SELECT 1", 30)
 
         assert result.result_class == ResultClass.INCONCLUSIVE, error_name
-        assert result.error_code == "ck_396", error_name
+        expected_code = "query_result_row_limit_exceeded" if error_name in {"TOO_MANY_ROWS", "TOO_MANY_ROWS_OR_BYTES"} else "ck_396"
+        assert result.error_code == expected_code, error_name
         assert result.error_name == error_name
         assert result.retryable is False, error_name
+        if error_name in {"TOO_MANY_ROWS", "TOO_MANY_ROWS_OR_BYTES"}:
+            assert result.rows == []
+            assert result.row_count == 0
+            assert any("SQL" in warning and "导出" in warning for warning in result.quality_warnings)

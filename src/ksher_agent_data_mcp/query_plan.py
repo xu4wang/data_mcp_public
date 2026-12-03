@@ -12,7 +12,7 @@ from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, field
 
-QUERY_PLAN_TTL_SECONDS = 5 * 60
+QUERY_PLAN_TTL_SECONDS = 10 * 60
 QUERY_PLAN_TTL_MAX_SECONDS = 15 * 60
 QUERY_PLAN_COMPARE_TTL_MAX_SECONDS = 15 * 60
 REPAIR_CHAIN_TTL_SECONDS = 5 * 60

@@ -33,6 +33,7 @@ _RESOURCE_LIMIT_ERROR_NAMES = {
     "QUERY_WAS_CANCELLED",
     "TIMEOUT_EXCEEDED",
     "TOO_MANY_ROWS_OR_BYTES",
+    "TOO_MANY_ROWS",
 }
 
 
@@ -143,8 +144,13 @@ class TChouseCQueryExecutor(QueryExecutor):
         except HTTPError as exc:
             message = sanitize_clickhouse_error(exc, target.password)
             error_code, error_name = clickhouse_error_identity(message)
+            row_limit_exceeded = error_name in {"TOO_MANY_ROWS", "TOO_MANY_ROWS_OR_BYTES"} or (
+                error_name is None and error_code == "ck_396"
+            )
             is_policy_error = error_name in _POLICY_ERROR_NAMES
-            is_resource_limit = error_name in _RESOURCE_LIMIT_ERROR_NAMES
+            is_resource_limit = error_name in _RESOURCE_LIMIT_ERROR_NAMES or row_limit_exceeded
+            if row_limit_exceeded:
+                message += "；查询结果超过容量，请在 SQL 中汇总、缩小查询范围或使用导出；未返回部分数据"
             return _error_result(
                 started=started,
                 credential=credential,
@@ -160,7 +166,7 @@ class TChouseCQueryExecutor(QueryExecutor):
                         else ResultClass.CK_QUERY_ERROR
                     )
                 ),
-                error_code=error_code or f"http_{exc.code}",
+                error_code="query_result_row_limit_exceeded" if row_limit_exceeded else error_code or f"http_{exc.code}",
                 error_name=error_name,
                 retryable=not is_policy_error and not is_resource_limit,
             )
