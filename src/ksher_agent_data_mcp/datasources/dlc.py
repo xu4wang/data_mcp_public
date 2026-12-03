@@ -592,7 +592,7 @@ class DlcQueryExecutor(QueryExecutor):
                 "fine_grained_policy_not_supported",
                 ResultClass.POLICY_ERROR,
             )
-        if not self._slots.acquire(blocking=False):
+        if not self._slots.acquire(timeout=self.settings.query_queue_wait_seconds):
             return _dlc_error(
                 query_ref,
                 sql,

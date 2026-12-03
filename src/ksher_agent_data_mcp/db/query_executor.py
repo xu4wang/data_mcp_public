@@ -119,7 +119,7 @@ class TChouseCQueryExecutor(QueryExecutor):
             )
 
         query_id = f"q_{uuid.uuid4().hex}"
-        if not self._slots.acquire(blocking=False):
+        if not self._slots.acquire(timeout=self.settings.query_queue_wait_seconds):
             return _error_result(
                 started=started,
                 credential=credential,

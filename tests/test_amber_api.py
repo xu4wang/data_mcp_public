@@ -76,6 +76,7 @@ def test_amber_query_uses_only_signed_identity_and_exact_sql(tmp_path) -> None:
     assert response.status_code == 200
     assert response.json()["limit_notice"] == "查询结果达到或超出限制（上限 20 行）"
     assert response.json()["user_limit_notice"] == "当前结果仅代表限定范围，不能用于全量汇总。"
+    assert "preview_only" not in response.json()
     assert [call[0] for call in service.calls] == ["validate", "run"]
     validate, run = service.calls
     assert validate[1][0] == "on_test_user"
@@ -225,7 +226,7 @@ def test_schedule_calls_from_one_run_count_once(tmp_path) -> None:
 def test_trial_channel_sets_restricted_query_limit(tmp_path) -> None:
     runtime, service, private_key, kid = build_runtime(tmp_path)
 
-    runtime.execute(
+    result = runtime.execute(
         f"Amber {sign_token(private_key, kid, overrides={'channel': 'bot.trial'})}",
         AmberQueryRequest(sql="SELECT 1"),
     )
@@ -233,6 +234,9 @@ def test_trial_channel_sets_restricted_query_limit(tmp_path) -> None:
     context = service.calls[0][2]["audit_context"]
     assert context["sender_type"] == "user"
     assert context["query_max_rows"] == "20"
+    assert result["preview_only"] is True
+    assert result["preview_max_rows"] == runtime.settings.amber_trial_max_rows
+    assert str(result["preview_max_rows"]) in result["preview_notice"]
 
 
 def test_trial_limit_is_applied_again_by_run_guard(tmp_path, monkeypatch) -> None:

@@ -5,7 +5,7 @@ import { pinnedModelLookup, resolvePrivateModelAddress } from '../mcp/private-ne
 import { providerFailureDiagnostic } from './model-input.js';
 
 const invalid = () => new Error('result_agent_claude_provider_invalid');
-const MAX_BYTES = 5 * 1024 * 1024;
+const MAX_BYTES = 40 * 1024 * 1024;
 
 function parts(value) {
   if (typeof value === 'string') return [{ type: 'text', text: value }];

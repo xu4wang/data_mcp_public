@@ -35,7 +35,8 @@ class Settings(BaseSettings):
     )
     default_limit: int = Field(default=200, alias="DEFAULT_LIMIT", ge=1)
     query_timeout_seconds: int = Field(default=60, alias="QUERY_TIMEOUT_SECONDS", ge=1)
-    query_max_concurrency: int = Field(default=4, alias="QUERY_MAX_CONCURRENCY", ge=1)
+    query_max_concurrency: int = Field(default=8, alias="QUERY_MAX_CONCURRENCY", ge=1)
+    query_queue_wait_seconds: float = Field(default=20, alias="QUERY_QUEUE_WAIT_SECONDS", ge=0)
     query_repair_max_failures: int = Field(
         default=3, alias="QUERY_REPAIR_MAX_FAILURES", ge=1, le=10
     )
@@ -51,7 +52,7 @@ class Settings(BaseSettings):
         ge=1,
         le=15 * 60,
     )
-    max_sql_bytes: int = Field(default=20_000, alias="MAX_SQL_BYTES", ge=100)
+    max_sql_bytes: int = Field(default=65_536, alias="MAX_SQL_BYTES", ge=100)
     require_partition_filter: bool = Field(default=True, alias="REQUIRE_PARTITION_FILTER")
 
     metadata_provider: str = Field(default="tchouse_c", alias="METADATA_PROVIDER")
@@ -61,7 +62,7 @@ class Settings(BaseSettings):
     enabled_datasources: str = Field(
         default="tchouse-c", alias="DATA_MCP_ENABLED_DATASOURCES"
     )
-    export_max_rows: int = Field(default=100_000, alias="DATA_MCP_EXPORT_MAX_ROWS", ge=1)
+    export_max_rows: int = Field(default=1_000_000, alias="DATA_MCP_EXPORT_MAX_ROWS", ge=1)
     export_max_bytes: int = Field(
         default=1024 * 1024 * 1024, alias="DATA_MCP_EXPORT_MAX_BYTES", ge=1
     )

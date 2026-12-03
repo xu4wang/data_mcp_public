@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { cleanupResultTask, sweepStaleResultTasks } from './task-cleanup.js';
 
-const MAX_IPC_BYTES = 6 * 1024 * 1024;
+const MAX_IPC_BYTES = 40 * 1024 * 1024;
 // Leave enough room for a bounded model retry while still returning a
 // controlled error before the outer Data MCP tool deadline.
 const AGENT_TIMEOUT_MS = RESULT_WORKER_TIMEOUT_MS;
