@@ -46,7 +46,7 @@ def test_clickhouse_returns_all_rows_or_no_rows(monkeypatch, ceiling, expected_s
         assert observed["query_settings"]["result_overflow_mode"] == "throw"
         assert observed["query_settings"]["max_result_rows"] == str(ceiling)
     else:
-        assert "result_overflow_mode" not in observed["query_settings"]
+        assert observed["query_settings"]["result_overflow_mode"] == "throw"
         assert "max_result_rows" not in observed["query_settings"]
 
 

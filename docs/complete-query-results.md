@@ -2,10 +2,10 @@
 
 普通查询不再自动追加 `LIMIT 200`，也不把用户写的较大 `LIMIT` 压成服务行数上限。SQL 自带的 LIMIT、OFFSET、子查询和 UNION 范围保持原意；明确查询 Top N 仍只代表该范围，不能当全量业务数据。
 
-`MAX_ROWS` 默认 0：普通查询不再施加服务行数容量；ClickHouse 请求不发送 `max_result_rows` 或 `result_overflow_mode`，让集群用户/profile 生效，不以查询级 0 覆盖它们。正数仍表示可选服务容量，超限拒绝部分交付。已有部署文件显式写的 1000 不会自动变化，须由运维另行批准修改；本 PR 不部署、不重启。
+`MAX_ROWS` 默认 0：普通查询不再施加服务行数容量；ClickHouse 请求不发送 `max_result_rows`，让集群用户/profile 的行数上限生效，不以查询级 0 覆盖它。无论行数容量是否为 0，始终发送 `result_overflow_mode=throw`，避免 profile 的 break 模式返回成功前缀。正数仍表示可选服务容量，超限拒绝部分交付。已有部署文件显式写的 1000 不会自动变化，须由运维另行批准修改；本 PR 不部署、不重启。
 
-- ClickHouse 原 SQL 执行；仅正数服务容量或内部显式行数限制下发送 `max_result_rows` 和 `result_overflow_mode=throw`。返回体行数超服务容量或响应不完整时明确失败。
-- ClickHouse HTTP 响应在 JSON 解析前受 `DATA_MCP_QUERY_MAX_RESPONSE_BYTES` 限制，默认 134217728 字节（128MiB，必须为正整数）。仅多读一字节检测溢出，超限关闭响应、释放并发槽并返回 `query_result_byte_limit_exceeded`，无数据行且不返还计划名额；HTTP 失败诊断只读取最多 16KiB。该限制保护响应读取容量，并非 Python 解码、对象展开或整个进程 RSS 的硬上限，也不改变双模型或单模型输出容量。
+- ClickHouse 原 SQL 执行；仅正数服务容量或内部显式行数限制下发送 `max_result_rows`，始终发送 `result_overflow_mode=throw`。返回体行数超服务容量或响应不完整时明确失败。
+- ClickHouse HTTP 响应在 JSON 解析前受 `DATA_MCP_QUERY_MAX_RESPONSE_BYTES` 限制，默认 67108864 字节（64MiB，必须为正整数）。仅多读一字节检测溢出，超限关闭响应、释放并发槽并返回 `query_result_byte_limit_exceeded`，无数据行且不返还计划名额；HTTP 失败诊断只读取最多 16KiB。该限制保护响应读取容量，并非 Python 解码、对象展开或整个进程 RSS 的硬上限，也不改变双模型或单模型输出容量。
 - DLC 继续按 NextToken 读分页；超过资源容量或读取超时则失败，不把已取得的前缀当成功结果。
 - 默认查询时限、并发、数据库用户权限和集群内存/扫描资源政策均保持。取消自动 LIMIT 不保证大查询一定执行成功，也不证明 SQL 业务口径正确。
 - `truncated`、`truncation_uncertain`、`user_limit_reached` 及双模型完整性检查保留。超限失败的结果没有业务行；已标记不完整的结果不能用于全量总量或占比。
@@ -20,4 +20,4 @@
 
 每次占用有宿主生成的独立凭据，重复结算不会多返还；过期后即使旧执行才返回失败，也不能复活计划。已有执行或 compare 并发执行占用的次数不会被别的执行释放。重跑仍经过全部本人权限与 SQL 校验。导出的写文件/交付状态不在这次返还范围内，避免文件副作用被重放。
 
-部署前需由有权限者核对所有查询账号的 `max_result_rows`、`max_result_bytes`、`max_memory_usage` 及 `result_overflow_mode`。本次未查询真实集群，不假定已有限额；要确保集群容量溢出明确失败而不是返回成功前缀，应配置 `result_overflow_mode=throw`。profile 的 break 模式可能产生成功但不完整的响应，服务不能凭未提供的元数据证明其完整性。显式内部试运行/导出限制仍可能发送其自身的查询级行数设置。
+部署前需由有权限者核对所有查询账号的 `max_result_rows`、`max_result_bytes`、`max_memory_usage`。本次未查询真实集群，不假定已有限额；服务的查询级 `result_overflow_mode=throw` 确保集群容量溢出报错，不依赖 profile 的 overflow 默认值。显式内部试运行/导出限制仍可能发送其自身的查询级行数设置。

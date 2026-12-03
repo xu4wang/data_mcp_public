@@ -141,7 +141,8 @@ class TChouseCQueryExecutor(QueryExecutor):
                     "max_execution_time": str(
                         min(timeout_seconds, self.settings.query_timeout_seconds)
                     ),
-                    **({"max_result_rows": str(effective_max_rows), "result_overflow_mode": "throw"}
+                    "result_overflow_mode": "throw",
+                    **({"max_result_rows": str(effective_max_rows)}
                        if effective_max_rows > 0 else {}),
                 },
                 max_response_bytes=self.settings.query_max_response_bytes,
@@ -311,7 +312,7 @@ def execute_clickhouse_json(
     query_id: str,
     timeout_seconds: int,
     query_settings: dict[str, str] | None = None,
-    max_response_bytes: int = 128 * 1024 * 1024,
+    max_response_bytes: int = 64 * 1024 * 1024,
 ) -> dict[str, Any]:
     query = sql.strip().rstrip(";")
     if " format " not in f" {query.lower()} ":

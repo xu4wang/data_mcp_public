@@ -29,9 +29,9 @@ def test_cluster_row_settings_are_not_overridden_at_zero(monkeypatch, configured
     monkeypatch.setattr(query_executor, "urlopen", open_response)
     result = TChouseCQueryExecutor(Settings(MAX_ROWS=configured)).run(credential(), "SELECT 1", 10, max_rows=explicit)
     assert result.status == Status.SUCCESS
+    assert observed["result_overflow_mode"] == ["throw"]
     if expected is None:
         assert "max_result_rows" not in observed
-        assert "result_overflow_mode" not in observed
     else:
         assert observed["max_result_rows"] == [expected]
         assert observed["result_overflow_mode"] == ["throw"]
