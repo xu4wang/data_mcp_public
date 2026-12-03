@@ -146,8 +146,11 @@ When the user describes a metric, topic, or business object instead of a table:
    - when it is absent, this Bot is explicitly configured for single-model
      operation: use `run_query_for_user` for bounded analysis. For a complete
      query-to-Excel export, prefer `export_query_to_excel_file` after validation;
-     the existing service generates the workbook and the host sends it directly
-     to the original conversation. Rows do not enter model context on that path.
+     the existing service generates the workbook and returns only a readable
+     local file path and exact statistics. Send that path to the current
+     conversation using `botmux send --files <path>`. Ready is not delivered:
+     confirm success from the send receipt before claiming the file was sent.
+     Rows do not enter model context through this export tool.
 7. Pass the same byte-exact SQL string to validate and run. Use trimming only to
    reject blank input; do not normalize or reformat SQL between the two calls.
 8. Keep SQL validation, account mapping, query execution limits, and audit on
@@ -179,11 +182,17 @@ When the user names a table directly:
 ## Result artifacts
 
 For a direct Excel export, pass byte-exact validated SQL and `query_plan_id` to
-`export_query_to_excel_file` in either mode. The host receipt includes only
-`delivered`, `deliveryId`, `fileCount`, `messageIds`; it has no row count or file
-statistics. Reply “行数见文件卡片”, never infer missing numbers. Do not fetch rows
-just to restate counts. More than 8MiB cannot be delivered through this host
-path: narrow the scope or validate separate batches, never quietly truncate.
+`export_query_to_excel_file` in either mode. In single mode it returns only
+`status`, `path`, `filename`, `row_count`, `bytes`. Use `botmux send --files <path>`
+to send the actual file to the current conversation, not a download-link card.
+You may report those exact statistics, but must not claim delivery until the
+send succeeds. Trusted scheduled runs use the task creator's identity and the
+task's current conversation; never supply caller/task/path overrides yourself.
+If access is denied, report it; do not copy into a broader readable directory.
+In dual mode the existing host receipt includes only `delivered`, `deliveryId`,
+`fileCount`, `messageIds`; it has no statistics. Reply “行数见文件卡片”, never infer
+missing numbers. Do not fetch rows just to restate counts. More than 8MiB fails:
+narrow the scope or validate separate batches, never quietly truncate.
 On delivery failure/unknown, check the original conversation before submitting
 a new plan; do not automatically repeat execution or delivery.
 

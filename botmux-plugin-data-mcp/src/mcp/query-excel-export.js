@@ -15,6 +15,23 @@ function privateDirectory(path) {
   return path;
 }
 
+function agentExportDirectory(root, caller, sessionId) {
+  if (!root || !isAbsolute(root)) throw new Error('export_agent_directory_not_configured');
+  const stat = lstatSync(root);
+  if (!stat.isDirectory() || stat.isSymbolicLink() || realpathSync(root) !== resolve(root)
+    || stat.uid !== process.getuid?.() || (stat.mode & 0o022)) throw new Error('export_directory_invalid');
+  let directory = resolve(root);
+  const segments = [caller.requestLarkAppId, 'u', caller.requestUserOpenId, 'data-mcp-exports', digest(sessionId)];
+  for (const [index, segment] of segments.entries()) {
+    directory = join(directory, segment);
+    try { mkdirSync(directory, { mode: 0o700 }); } catch (error) { if (error.code !== 'EEXIST') throw error; }
+    const segmentStat = lstatSync(directory);
+    if (!segmentStat.isDirectory() || segmentStat.isSymbolicLink() || realpathSync(directory) !== directory
+      || segmentStat.uid !== process.getuid?.() || (segmentStat.mode & (index >= 3 ? 0o077 : 0o022))) throw new Error('export_directory_invalid');
+  }
+  return directory;
+}
+
 function readBounded(path, limit) {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
@@ -34,7 +51,8 @@ function readBounded(path, limit) {
   } finally { closeSync(fd); }
 }
 
-function stageExport(body, { caller, args, sessionId, exportRoot, outbound, outboundStat }) {
+function stageExport(body, { caller, args, sessionId, exportRoot, outbound, outboundStat, scheduled, agentAttachmentsRoot }) {
+  if (agentAttachmentsRoot && agentExportDirectory(agentAttachmentsRoot, caller, sessionId) !== outbound) throw new Error('export_directory_changed');
   privateDirectory(outbound);
   const current = lstatSync(outbound);
   if (current.dev !== outboundStat.dev || current.ino !== outboundStat.ino) throw new Error('export_directory_changed');
@@ -57,7 +75,9 @@ function stageExport(body, { caller, args, sessionId, exportRoot, outbound, outb
     || receipt.export_id !== file.export_id || receipt.filename !== file.filename
     || receipt.file_bytes !== file.bytes || receipt.file_sha256 !== file.sha256 || receipt.row_count !== file.row_count
     || receipt.union_id !== caller.requestUserUnionId || receipt.lark_app_id !== caller.requestLarkAppId
-    || receipt.session_id !== sessionId || receipt.turn_id !== caller.turnId || receipt.sender_type !== 'user'
+    || receipt.session_id !== sessionId || receipt.turn_id !== caller.turnId || receipt.sender_type !== caller.senderType
+    || (scheduled ? receipt.task_id !== caller.taskId || receipt.caller_source !== 'schedule_creator'
+      : !!receipt.task_id || !!receipt.caller_source)
     || receipt.requested_sql_sha256 !== digest(args.sql)
     || !Number.isFinite(Date.parse(file.expires_at)) || Date.parse(file.expires_at) <= Date.now()
     || receipt.file_expires_at !== file.expires_at
@@ -72,15 +92,29 @@ function stageExport(body, { caller, args, sessionId, exportRoot, outbound, outb
   return { path: target, filename: file.filename, rowCount: file.row_count, bytes: bytes.length };
 }
 
-export async function prepareQueryExcelExport({ caller, args, sessionId, pluginHome, exportRoot, protectedDelivery, execute }) {
+export async function prepareQueryExcelExport({ caller, args, sessionId, pluginHome, exportRoot, protectedDelivery, execute,
+  handoff = 'host', agentAttachmentsRoot }) {
+  caller = caller ? { ...caller, hostCapabilities: caller.hostCapabilities ? [...caller.hostCapabilities] : [] } : caller;
+  args = args ? { ...args } : args;
   const failure = (code, message) => ({ content: [{ type: 'text', text: JSON.stringify({ status: 'failed', error_code: code, message }) }] });
-  if (caller?.source !== 'gateway_meta' || caller.senderType !== 'user' || caller.taskId || caller.callerSource
+  const agentHandoff = handoff === 'agent';
+  const scheduled = agentHandoff && caller?.callerSource === 'schedule_creator'
+    && ['user', 'bot'].includes(caller.senderType)
+    && typeof caller.taskId === 'string' && /^[A-Za-z0-9_-]{1,200}$/.test(caller.taskId)
+    && typeof caller.turnId === 'string' && caller.turnId.startsWith(`schedule:${caller.taskId}:`)
+    && caller.turnId.length > `schedule:${caller.taskId}:`.length && caller.turnId.length <= 400;
+  const human = caller?.senderType === 'user' && !caller.taskId && !caller.callerSource
+    && /^om_[A-Za-z0-9_-]{3,200}$/.test(caller.turnId || '');
+  if (!['host', 'agent'].includes(handoff) || (agentHandoff && protectedDelivery)
+    || caller?.source !== 'gateway_meta' || !(human || scheduled)
     || !/^cli_[A-Za-z0-9_-]{3,200}$/.test(caller.requestLarkAppId || '')
     || !/^on_[A-Za-z0-9_-]{3,200}$/.test(caller.requestUserUnionId || '')
-    || !/^om_[A-Za-z0-9_-]{3,200}$/.test(caller.turnId || '') || !sessionId
-    || !caller.hostCapabilities?.includes('result_delivery_v1')
+    || !sessionId || (agentHandoff && !/^ou_[A-Za-z0-9_-]{3,200}$/.test(caller.requestUserOpenId || ''))
+    || (!agentHandoff && !caller.hostCapabilities?.includes('result_delivery_v1'))
     || (protectedDelivery && !caller.hostCapabilities.includes('result_delivery_receipt_only_v1'))) {
-    return failure('export_host_identity_required', '导出需要可信真人身份和宿主文件投递能力，未执行查询。');
+    return failure('export_host_identity_required', agentHandoff
+      ? '导出需要宿主认证的本人身份或任务创建人身份及其应用内 open_id，未执行查询。'
+      : '导出需要可信真人身份和宿主文件投递能力，未执行查询。');
   }
   if (!args || Object.keys(args).some(key => !['sql', 'datasource', 'query_plan_id', 'filename', 'expected_source_version'].includes(key))
     || typeof args.sql !== 'string' || !args.sql.trim() || typeof args.query_plan_id !== 'string' || !args.query_plan_id.trim()
@@ -92,7 +126,7 @@ export async function prepareQueryExcelExport({ caller, args, sessionId, pluginH
   let ledger;
   let outboundStat;
   const deliveryId = `data-export-${randomUUID()}`;
-  const envelope = (markdown, files = []) => ({
+  const envelope = (markdown, files = []) => agentHandoff ? failure('export_failed', markdown) : ({
     content: [{ type: 'text', text: JSON.stringify({ status: 'submitted' }) }],
     _meta: { botmuxHostDelivery: { schemaVersion: 1, deliveryId, markdown, responseKind: 'final',
       ...(protectedDelivery ? { readPolicy: 'receipt-only' } : {}), ...(files.length ? { files } : {}) } },
@@ -100,11 +134,14 @@ export async function prepareQueryExcelExport({ caller, args, sessionId, pluginH
   if (!pluginHome || !exportRoot || !isAbsolute(exportRoot)) return envelope(userFailureMarkdown({
     error_code: 'export_outbox_not_configured', message: '服务端导出目录未配置，未执行查询。请维护方配置私有 DATA_MCP_EXPORT_OUTBOX_DIR。',
   }));
+  if (agentHandoff && (!agentAttachmentsRoot || !isAbsolute(agentAttachmentsRoot))) return failure(
+    'export_agent_directory_not_configured', '未配置绝对路径 DATA_MCP_EXPORT_AGENT_ATTACHMENTS_DIR，未执行查询。请维护方配置宿主现有的附件根目录，不要填写会话工作目录或个人子桶。');
   try {
     const home = lstatSync(pluginHome);
     if (!home.isDirectory() || home.isSymbolicLink() || realpathSync(pluginHome) !== resolve(pluginHome)
       || home.uid !== process.getuid?.() || (home.mode & 0o022)) throw new Error('export_directory_invalid');
-    outbound = privateDirectory(join(resolve(pluginHome), 'outbound'));
+    outbound = agentHandoff ? agentExportDirectory(agentAttachmentsRoot, caller, sessionId)
+      : privateDirectory(join(resolve(pluginHome), 'outbound'));
     outboundStat = lstatSync(outbound);
     const directory = privateDirectory(join(resolve(pluginHome), 'export-attempts-v1'));
     ledger = join(directory, digest(JSON.stringify([caller.requestLarkAppId, caller.requestUserUnionId, sessionId, args.query_plan_id])) + '.json');
@@ -115,19 +152,27 @@ export async function prepareQueryExcelExport({ caller, args, sessionId, pluginH
   } catch (error) {
     if (error.code === 'EEXIST') return failure('export_delivery_state_unconfirmed',
       '未重跑或重发。请先检查原会话中的文件卡片；如已失败，重新校验后发起新的导出。');
-    return envelope(userFailureMarkdown({ error_code: 'export_private_storage_unavailable',
-      message: '导出私有目录或预约账本写入失败，未执行查询、未生成文件。请联系维护方检查磁盘和目录权限；不要重复未知状态的导出。' }));
+    const message = userFailureMarkdown({ error_code: 'export_private_storage_unavailable',
+      message: '导出私有目录或预约账本写入失败，未执行查询、未生成文件。请联系维护方检查磁盘和目录权限；不要重复未知状态的导出。' });
+    return agentHandoff ? failure('export_private_storage_unavailable', message) : envelope(message);
   }
   let staged;
   try {
     const body = await execute();
+    if (agentHandoff && body?.status !== 'success') return failure(
+      typeof body?.error_code === 'string' ? body.error_code : 'export_query_failed', userFailureMarkdown(body));
     if (body?.status !== 'success') return envelope(userFailureMarkdown(body));
-    staged = stageExport(body, { caller, args, sessionId, exportRoot, outbound, outboundStat });
+    staged = stageExport(body, { caller, args, sessionId, exportRoot, outbound, outboundStat, scheduled,
+      ...(agentHandoff ? { agentAttachmentsRoot } : {}) });
+    if (agentHandoff) return { content: [{ type: 'text', text: JSON.stringify({ status: 'ready', path: staged.path,
+      filename: staged.filename, row_count: staged.rowCount, bytes: staged.bytes }) }] };
     return envelope(`Excel 导出完成。\n\n文件名：${staged.filename.replace(/[<>`*\[\]\\]/g, '_')}\n\n数据行数：${staged.rowCount}\n\n文件字节数：${staged.bytes}`, [{ path: staged.path }]);
   } catch (error) {
     if (staged) { try { unlinkSync(staged.path); } catch {} }
     const tooLarge = error.message === 'export_delivery_file_too_large';
-    return envelope(userFailureMarkdown({ error_code: tooLarge ? error.message : 'export_preparation_failed',
-      message: tooLarge ? 'Excel 超过宿主单文件 8MiB 投递上限，未投递文件。请缩小范围或分批导出，每批需分别校验 SQL。' : '导出请求或文件校验失败，未投递文件。请检查导出服务配置、身份与文件凭证。' }));
+    const code = tooLarge ? error.message : 'export_preparation_failed';
+    const message = userFailureMarkdown({ error_code: code,
+      message: tooLarge ? 'Excel 超过单文件 8MiB 投递上限，未投递文件。请缩小范围或分批导出，每批需分别校验 SQL。' : '导出请求或文件校验失败，未投递文件。请检查导出服务配置、身份与文件凭证。' });
+    return agentHandoff ? failure(code, message) : envelope(message);
   }
 }

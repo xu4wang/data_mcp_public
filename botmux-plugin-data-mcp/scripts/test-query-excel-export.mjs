@@ -96,6 +96,37 @@ try {
   const protectedInput = setup();
   const protectedResult = await prepareQueryExcelExport({ ...protectedInput.input, protectedDelivery: true, caller: { ...caller, hostCapabilities: [...caller.hostCapabilities, 'result_delivery_receipt_only_v1'] } });
   assert.equal(protectedResult._meta.botmuxHostDelivery.readPolicy, 'receipt-only'); safeContent(protectedResult);
+  for (const scheduled of [false, true]) {
+    const test = setup();
+    const attachments = join(root, `agent-attachments-${seq}`); mkdirSync(attachments, { mode: 0o755 });
+    const boundCaller = scheduled ? { ...caller, senderType: 'bot', callerSource: 'schedule_creator',
+      taskId: 'task_export', turnId: 'schedule:task_export:synthetic', hostCapabilities: [] } : { ...caller, hostCapabilities: [] };
+    Object.assign(test.receipt, { sender_type: boundCaller.senderType, turn_id: boundCaller.turnId,
+      ...(scheduled ? { caller_source: 'schedule_creator', task_id: 'task_export' } : {}) }); test.persist();
+    const result = await prepareQueryExcelExport({ ...test.input, caller: boundCaller, handoff: 'agent', agentAttachmentsRoot: attachments });
+    const metadata = JSON.parse(result.content[0].text);
+    assert.deepEqual(Object.keys(metadata).sort(), ['status', 'path', 'filename', 'row_count', 'bytes'].sort());
+    assert.equal(metadata.status, 'ready'); assert.equal(metadata.row_count, 2); assert.equal(metadata.bytes, bytes.length);
+    assert(metadata.path.startsWith(join(attachments, caller.requestLarkAppId, 'u', caller.requestUserOpenId) + '/'));
+    assert.deepEqual(readFileSync(metadata.path), bytes); assert.equal(result._meta, undefined);
+    assert(!JSON.stringify(result).includes('PRIVATE_EXPORT_ROW')); assert(!JSON.stringify(result).includes('MUST_NEVER_ESCAPE'));
+    for (const code of ['export_row_limit_exceeded', 'permission_denied', 'sql_error', 'query_plan_mismatch']) {
+      const refused = setup();
+      const response = await prepareQueryExcelExport({ ...refused.input, caller: boundCaller,
+        handoff: 'agent', agentAttachmentsRoot: attachments,
+        execute: async () => ({ status: 'error', error_code: code, rows: ['PRIVATE_EXPORT_ROW'],
+          message: `${code} password=MUST_NEVER_ESCAPE` }) });
+      assert.equal(JSON.parse(response.content[0].text).error_code, code);
+      assert.equal(response._meta, undefined);
+      assert(!JSON.stringify(response).includes('PRIVATE_EXPORT_ROW'));
+      assert(!JSON.stringify(response).includes('MUST_NEVER_ESCAPE'));
+    }
+    const oversized = setup(); oversized.body.file.bytes = 8 * 1024 * 1024 + 1;
+    const tooLarge = await prepareQueryExcelExport({ ...oversized.input, caller: boundCaller,
+      handoff: 'agent', agentAttachmentsRoot: attachments, execute: async () => oversized.body });
+    assert.equal(JSON.parse(tooLarge.content[0].text).error_code, 'export_delivery_file_too_large');
+    assert.equal(tooLarge._meta, undefined);
+  }
   let last;
   let serviceResult;
   service = createServer(async (request, response) => {
@@ -104,29 +135,43 @@ try {
     response.setHeader('content-type', 'application/json'); response.end(JSON.stringify(serviceResult));
   });
   await new Promise(resolve => service.listen(0, '127.0.0.1', resolve));
-  for (const [mode, protectedMode] of [['single', false], ['dual', false], ['dual', true]]) {
+  for (const [mode, protectedMode, scheduled] of [['single', false, false], ['single', false, true], ['dual', false, false], ['dual', true, false]]) {
     const test = setup(); serviceResult = test.body;
+    const attachments = join(test.input.pluginHome, 'attachments'); mkdirSync(attachments, { mode: 0o700 });
     const envFile = join(test.input.pluginHome, 'host.env'); writeFileSync(envFile, '', { mode: 0o600 });
     const env = { ...process.env };
     for (const key of Object.keys(env)) if (key.startsWith('DATA_MCP_') || key === 'KSHER_AGENT_DATA_MCP_ENV_FILE') delete env[key];
-    Object.assign(env, { BOTMUX_PLUGIN_HOME: test.input.pluginHome, BOTMUX_SESSION_ID: 'session_export', DATA_MCP_MODEL_MODE: mode, DATA_MCP_SERVICE_SOCKET_PATH: 'disabled', DATA_MCP_SERVICE_BASE_URL: `http://127.0.0.1:${service.address().port}`, DATA_MCP_EXPORT_OUTBOX_DIR: test.input.exportRoot, KSHER_AGENT_DATA_MCP_ENV_FILE: envFile });
+    Object.assign(env, { BOTMUX_PLUGIN_HOME: test.input.pluginHome, BOTMUX_SESSION_ID: 'session_export', DATA_MCP_MODEL_MODE: mode, DATA_MCP_SERVICE_SOCKET_PATH: 'disabled', DATA_MCP_SERVICE_BASE_URL: `http://127.0.0.1:${service.address().port}`, DATA_MCP_EXPORT_OUTBOX_DIR: test.input.exportRoot, DATA_MCP_EXPORT_AGENT_ATTACHMENTS_DIR: attachments, KSHER_AGENT_DATA_MCP_ENV_FILE: envFile });
     const child = spawn(process.execPath, [join(pluginRoot, 'dist/mcp/server.js')], { env, stdio: ['pipe', 'pipe', 'pipe'] }); children.push(child);
     const lines = createInterface({ input: child.stdout }); const pending = new Map(); let id = 0;
     lines.on('line', text => { const value = JSON.parse(text); pending.get(value.id)?.(value); });
     const rpc = (method, params) => new Promise((resolve, reject) => { const n = ++id; const timer = setTimeout(() => reject(Error('export_rpc_timeout')), 10000); pending.set(n, value => { clearTimeout(timer); resolve(value); }); child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: n, method, params }) + '\n'); });
     const tools = (await rpc('tools/list')).result.tools; assert(tools.some(tool => tool.name === 'export_query_to_excel_file'));
     const { source, ...wireCaller } = caller;
+    if (mode === 'single') wireCaller.hostCapabilities = [];
+    if (scheduled) {
+      Object.assign(wireCaller, { source: 'schedule_creator', senderType: 'bot', taskId: 'task_export', turnId: 'schedule:task_export:synthetic' });
+      Object.assign(test.receipt, { caller_source: 'schedule_creator', sender_type: 'bot', task_id: 'task_export', turn_id: wireCaller.turnId }); test.persist();
+    }
     if (protectedMode) wireCaller.hostCapabilities = [...caller.hostCapabilities, 'result_delivery_receipt_only_v1'];
     const response = await rpc('tools/call', { name: 'export_query_to_excel_file', arguments: args, _meta: { botmuxTrustedCaller: wireCaller } });
-    safeContent(response.result); assert(response.result._meta, JSON.stringify(response)); assert.equal(response.result._meta.botmuxHostDelivery.files.length, 1);
-    assert.equal(response.result._meta.botmuxHostDelivery.readPolicy, protectedMode ? 'receipt-only' : undefined);
+    const agentFile = mode === 'single' ? JSON.parse(response.result.content[0].text) : undefined;
+    if (agentFile) {
+      assert.equal(agentFile.status, 'ready'); assert.equal(agentFile.row_count, 2); assert.equal(agentFile.bytes, bytes.length);
+      assert.deepEqual(readFileSync(agentFile.path), bytes); assert.equal(response.result._meta, undefined);
+      assert(!JSON.stringify(response).includes('MUST_NEVER_ESCAPE'));
+    } else {
+      safeContent(response.result); assert(response.result._meta, JSON.stringify(response)); assert.equal(response.result._meta.botmuxHostDelivery.files.length, 1);
+      assert.equal(response.result._meta.botmuxHostDelivery.readPolicy, protectedMode ? 'receipt-only' : undefined);
+    }
     assert.equal(last.path, '/agent/export-query-excel-file'); assert.equal(last.body.query_plan_id, args.query_plan_id); assert.equal(last.body.sql, args.sql);
     assert.equal(last.body.request_user_union_id, caller.requestUserUnionId); assert.equal(last.body.caller_session_id, 'session_export');
+    if (scheduled) { assert.equal(last.body.caller_source, 'schedule_creator'); assert.equal(last.body.caller_task_id, 'task_export'); assert.equal(last.body.caller_turn_id, wireCaller.turnId); }
     const count = last;
     const duplicate = await rpc('tools/call', { name: 'export_query_to_excel_file', arguments: args, _meta: { botmuxTrustedCaller: wireCaller } });
     if (!protectedMode) assert.equal(JSON.parse(duplicate.result.content[0].text).error_code, 'export_delivery_state_unconfirmed');
     assert.equal(last, count);
-    assert(existsSync(response.result._meta.botmuxHostDelivery.files[0].path));
+    assert(existsSync(agentFile?.path || response.result._meta.botmuxHostDelivery.files[0].path));
     child.stdin.end(); await new Promise(resolve => child.once('close', resolve)); sessions.push(mode);
   }
   console.log('query Excel export passed: real workbook and row count, byte/digest/receipt guards, source identity, no row egress, no repeated reservation, single/dual real plugin RPC');

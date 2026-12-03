@@ -3,6 +3,7 @@ import { isAbsolute, resolve } from 'node:path';
 
 export const TEST_PROFILE_ALLOWED_KEYS = new Set([
   'DATA_MCP_EXPORT_OUTBOX_DIR',
+  'DATA_MCP_EXPORT_AGENT_ATTACHMENTS_DIR',
   'DATA_MCP_RESULT_EXECUTOR',
   'DATA_MCP_RESULT_CLI_BIN',
   'DATA_MCP_RESULT_CLI_KIND',

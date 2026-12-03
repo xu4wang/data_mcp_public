@@ -325,11 +325,14 @@ async function serverOverlap() {
   }
   const envFile = join(test.base, 'host.env');
   fs.writeFileSync(envFile, '', { mode: 0o600 });
+  const attachments = join(test.base, 'attachments');
+  fs.mkdirSync(attachments, { mode: 0o700 });
   Object.assign(env, {
     BOTMUX_PLUGIN_HOME: test.input.pluginHome, BOTMUX_SESSION_ID: test.input.sessionId,
     DATA_MCP_MODEL_MODE: 'single', DATA_MCP_SERVICE_SOCKET_PATH: 'disabled',
     DATA_MCP_SERVICE_BASE_URL: `http://127.0.0.1:${service.address().port}`,
-    DATA_MCP_EXPORT_OUTBOX_DIR: test.input.exportRoot, KSHER_AGENT_DATA_MCP_ENV_FILE: envFile,
+    DATA_MCP_EXPORT_OUTBOX_DIR: test.input.exportRoot, DATA_MCP_EXPORT_AGENT_ATTACHMENTS_DIR: attachments,
+    KSHER_AGENT_DATA_MCP_ENV_FILE: envFile,
   });
   const peer = startChild([join(pluginRoot, 'src/mcp/server.js')], { env });
   const lines = createInterface({ input: peer.child.stdout });
@@ -359,8 +362,12 @@ async function serverOverlap() {
     assert.equal(calls, 1);
     release.resolve();
     const completed = await bounded(first, 'server_export_timeout');
-    assert.equal(delivery(completed.result).files.length, 1);
-    assert.deepEqual(content(completed.result), { status: 'submitted' });
+    assert.equal(delivery(completed.result), undefined);
+    const ready = content(completed.result);
+    assert.equal(ready.status, 'ready');
+    assert.deepEqual(fs.readFileSync(ready.path), test.bytes);
+    assert.equal(ready.row_count, 1);
+    assert.equal(ready.bytes, test.bytes.length);
     assert.equal(calls, 1);
   } finally {
     release.resolve();
