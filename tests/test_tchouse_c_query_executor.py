@@ -48,7 +48,7 @@ def test_clickhouse_transport_ignores_service_side_read_and_memory_limits(
         def __exit__(self, exc_type, exc, traceback):
             return False
 
-        def read(self) -> bytes:
+        def read(self, size=-1) -> bytes:
             return b'{"data": [], "rows": 0}'
 
     def fake_urlopen(request, timeout):
@@ -92,7 +92,7 @@ def test_clickhouse_transport_preserves_decimal_and_large_integer_tokens(
         def __exit__(self, exc_type, exc, traceback):
             return False
 
-        def read(self) -> bytes:
+        def read(self, size=-1) -> bytes:
             return (
                 b'{"meta":['
                 b'{"name":"amount","type":"Decimal(38,2)"},'
@@ -131,7 +131,7 @@ def test_clickhouse_transport_defensively_preserves_unquoted_decimal(monkeypatch
         def __exit__(self, exc_type, exc, traceback):
             return False
 
-        def read(self) -> bytes:
+        def read(self, size=-1) -> bytes:
             return b'{"data":[{"amount":9007199254740993.01}],"rows":1}'
 
     monkeypatch.setattr(query_executor, "urlopen", lambda request, timeout: FakeResponse())
@@ -153,7 +153,7 @@ def test_tchouse_executor_keeps_exact_values_in_query_result(monkeypatch) -> Non
         def __exit__(self, exc_type, exc, traceback):
             return False
 
-        def read(self) -> bytes:
+        def read(self, size=-1) -> bytes:
             return (
                 b'{"meta":['
                 b'{"name":"amount","type":"Decimal(38,2)"},'
@@ -179,7 +179,7 @@ def test_tchouse_executor_keeps_exact_values_in_query_result(monkeypatch) -> Non
 def test_tchouse_c_executor_converts_json_response(monkeypatch) -> None:
     seen_settings = {}
 
-    def fake_execute_clickhouse_json(target, sql, query_id, timeout_seconds, query_settings=None):
+    def fake_execute_clickhouse_json(target, sql, query_id, timeout_seconds, query_settings=None, **kwargs):
         seen_settings.update(query_settings or {})
         return {
             "meta": [
@@ -215,7 +215,7 @@ def test_tchouse_c_executor_converts_json_response(monkeypatch) -> None:
 def test_tchouse_c_executor_uses_per_call_export_row_limit(monkeypatch) -> None:
     seen_settings = {}
 
-    def fake_execute_clickhouse_json(target, sql, query_id, timeout_seconds, query_settings=None):
+    def fake_execute_clickhouse_json(target, sql, query_id, timeout_seconds, query_settings=None, **kwargs):
         seen_settings.update(query_settings or {})
         return {
             "meta": [{"name": "number", "type": "UInt64"}],
@@ -247,7 +247,7 @@ def test_tchouse_c_executor_exposes_limit_metadata_without_interpreting_sql_poli
     returned_rows: int,
     rows_before_limit: int,
 ) -> None:
-    def fake_execute_clickhouse_json(target, sql, query_id, timeout_seconds, query_settings=None):
+    def fake_execute_clickhouse_json(target, sql, query_id, timeout_seconds, query_settings=None, **kwargs):
         return {
             "meta": [{"name": "number", "type": "UInt64"}],
             "data": [{"number": 1}] * returned_rows,
@@ -269,7 +269,7 @@ def test_tchouse_c_executor_exposes_limit_metadata_without_interpreting_sql_poli
 def test_tchouse_c_executor_detects_incomplete_payload_from_reported_row_count(
     monkeypatch,
 ) -> None:
-    def fake_execute_clickhouse_json(target, sql, query_id, timeout_seconds, query_settings=None):
+    def fake_execute_clickhouse_json(target, sql, query_id, timeout_seconds, query_settings=None, **kwargs):
         return {
             "meta": [{"name": "number", "type": "UInt64"}],
             "data": [{"number": 1}],
@@ -282,7 +282,9 @@ def test_tchouse_c_executor_detects_incomplete_payload_from_reported_row_count(
         _credential(), "SELECT number FROM numbers(2) LIMIT 2", 30
     )
 
-    assert result.truncated is True
+    assert result.status == Status.ERROR
+    assert result.error_code == "query_result_incomplete"
+    assert result.rows == []
 
 
 def test_tchouse_c_executor_rejects_other_datasource() -> None:
@@ -310,7 +312,7 @@ def test_tchouse_c_executor_returns_structured_error(monkeypatch) -> None:
 
 
 def test_tchouse_c_sql_error_is_classified_for_repair(monkeypatch) -> None:
-    def fake_execute_clickhouse_json(target, sql, query_id, timeout_seconds, query_settings=None):
+    def fake_execute_clickhouse_json(target, sql, query_id, timeout_seconds, query_settings=None, **kwargs):
         raise HTTPError(
             url="http://clickhouse/",
             code=500,
@@ -330,6 +332,22 @@ def test_tchouse_c_sql_error_is_classified_for_repair(monkeypatch) -> None:
     assert result.retryable is True
 
 
+def test_tchouse_c_row_overflow_numeric_code_fails_without_rows(monkeypatch):
+    def fail(*args, **kwargs):
+        raise HTTPError(
+            url="http://clickhouse/", code=500, msg="failure", hdrs=None,
+            fp=BytesIO(b"Code: 396. DB::Exception: Result limit exceeded"),
+        )
+
+    monkeypatch.setattr(query_executor, "execute_clickhouse_json", fail)
+    result = TChouseCQueryExecutor(Settings()).run(_credential(), "SELECT 1", 30)
+    assert result.error_code == "query_result_row_limit_exceeded"
+    assert result.result_class == ResultClass.INCONCLUSIVE
+    assert result.retryable is False
+    assert result.rows == []
+    assert result.row_count == 0
+
+
 def test_tchouse_c_resource_limit_errors_are_inconclusive_and_not_repairable(
     monkeypatch,
 ) -> None:
@@ -338,6 +356,7 @@ def test_tchouse_c_resource_limit_errors_are_inconclusive_and_not_repairable(
         "QUERY_WAS_CANCELLED",
         "TIMEOUT_EXCEEDED",
         "TOO_MANY_ROWS_OR_BYTES",
+        "TOO_MANY_ROWS",
     ):
         def fake_execute_clickhouse_json(
             target,
@@ -345,6 +364,7 @@ def test_tchouse_c_resource_limit_errors_are_inconclusive_and_not_repairable(
             query_id,
             timeout_seconds,
             query_settings=None,
+            max_response_bytes=None,
             *,
             _error_name=error_name,
         ):
@@ -368,6 +388,11 @@ def test_tchouse_c_resource_limit_errors_are_inconclusive_and_not_repairable(
         result = TChouseCQueryExecutor(Settings()).run(_credential(), "SELECT 1", 30)
 
         assert result.result_class == ResultClass.INCONCLUSIVE, error_name
-        assert result.error_code == "ck_396", error_name
+        expected_code = "query_result_row_limit_exceeded" if error_name in {"TOO_MANY_ROWS", "TOO_MANY_ROWS_OR_BYTES"} else "ck_396"
+        assert result.error_code == expected_code, error_name
         assert result.error_name == error_name
         assert result.retryable is False, error_name
+        if error_name in {"TOO_MANY_ROWS", "TOO_MANY_ROWS_OR_BYTES"}:
+            assert result.rows == []
+            assert result.row_count == 0
+            assert any("SQL" in warning and "导出" in warning for warning in result.quality_warnings)

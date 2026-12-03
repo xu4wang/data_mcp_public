@@ -1876,7 +1876,28 @@ async function handleToolCall(request) {
   }
 
   if (name === 'run_query_for_user' && modelMode === 'single') {
-    ok(request.id, jsonTool(await callDataMcpService('run', caller, argsFrom(request), runtimeConfig)));
+    const configuredBytes = runtimeConfig.value('DATA_MCP_SINGLE_RESULT_MAX_BYTES');
+    const maxBytes = configuredBytes === undefined ? 256 * 1024 : Number(configuredBytes);
+    if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) {
+      ok(request.id, jsonTool({status: 'error', error_code: 'single_model_result_byte_limit_invalid'}));
+      return;
+    }
+    const result = jsonTool(await callDataMcpService('run', caller, argsFrom(request), runtimeConfig));
+    if (Buffer.byteLength(result.content[0].text, 'utf8') > maxBytes) {
+      ok(request.id, jsonTool({
+        status: 'error',
+        result_class: 'inconclusive',
+        error_code: 'single_model_result_too_large',
+        rows: [],
+        row_count: 0,
+        truncated: true,
+        truncation_uncertain: false,
+        retryable: false,
+        message: '查询结果超过单模型输出字节容量，未返回任何数据行；请在 SQL 中汇总、缩小查询范围，或使用导出。不能据此计算全量总量或占比。',
+      }));
+      return;
+    }
+    ok(request.id, result);
     return;
   }
 

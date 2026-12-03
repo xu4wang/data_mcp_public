@@ -33,7 +33,12 @@ _RESOURCE_LIMIT_ERROR_NAMES = {
     "QUERY_WAS_CANCELLED",
     "TIMEOUT_EXCEEDED",
     "TOO_MANY_ROWS_OR_BYTES",
+    "TOO_MANY_ROWS",
 }
+
+
+class QueryResponseTooLarge(Exception):
+    pass
 
 
 class QueryExecutor(ABC):
@@ -101,7 +106,7 @@ class TChouseCQueryExecutor(QueryExecutor):
         max_rows: int | None = None,
     ) -> QueryResult:
         started = time.perf_counter()
-        effective_max_rows = max_rows or self.settings.max_rows
+        effective_max_rows = self.settings.max_rows if max_rows is None else max_rows
         if credential.datasource != "tchouse-c":
             return QueryResult(
                 status=Status.ERROR,
@@ -136,15 +141,29 @@ class TChouseCQueryExecutor(QueryExecutor):
                     "max_execution_time": str(
                         min(timeout_seconds, self.settings.query_timeout_seconds)
                     ),
-                    "max_result_rows": str(effective_max_rows),
                     "result_overflow_mode": "throw",
+                    **({"max_result_rows": str(effective_max_rows)}
+                       if effective_max_rows > 0 else {}),
                 },
+                max_response_bytes=self.settings.query_max_response_bytes,
+            )
+        except QueryResponseTooLarge:
+            return _error_result(
+                started=started, credential=credential, query_id=query_id, sql=sql,
+                message="数据库响应超过服务字节容量，未返回部分数据；请在 SQL 中汇总、缩小范围或使用导出",
+                result_class=ResultClass.INCONCLUSIVE,
+                error_code="query_result_byte_limit_exceeded", retryable=False,
             )
         except HTTPError as exc:
             message = sanitize_clickhouse_error(exc, target.password)
             error_code, error_name = clickhouse_error_identity(message)
+            row_limit_exceeded = error_name in {"TOO_MANY_ROWS", "TOO_MANY_ROWS_OR_BYTES"} or (
+                error_name is None and error_code == "ck_396"
+            )
             is_policy_error = error_name in _POLICY_ERROR_NAMES
-            is_resource_limit = error_name in _RESOURCE_LIMIT_ERROR_NAMES
+            is_resource_limit = error_name in _RESOURCE_LIMIT_ERROR_NAMES or row_limit_exceeded
+            if row_limit_exceeded:
+                message += "；查询结果超过容量，请在 SQL 中汇总、缩小查询范围或使用导出；未返回部分数据"
             return _error_result(
                 started=started,
                 credential=credential,
@@ -160,7 +179,7 @@ class TChouseCQueryExecutor(QueryExecutor):
                         else ResultClass.CK_QUERY_ERROR
                     )
                 ),
-                error_code=error_code or f"http_{exc.code}",
+                error_code="query_result_row_limit_exceeded" if row_limit_exceeded else error_code or f"http_{exc.code}",
                 error_name=error_name,
                 retryable=not is_policy_error and not is_resource_limit,
             )
@@ -209,6 +228,13 @@ class TChouseCQueryExecutor(QueryExecutor):
             for column in meta
         ]
         row_count = int(payload.get("rows", len(rows)))
+        if effective_max_rows and max(len(rows), row_count) > effective_max_rows:
+            return _error_result(
+                started=started, credential=credential, query_id=query_id, sql=sql,
+                message="查询结果超过服务行数容量，请在 SQL 中汇总或使用导出；未返回部分数据",
+                result_class=ResultClass.INCONCLUSIVE,
+                error_code="query_result_row_limit_exceeded", retryable=False,
+            )
         rows_before_limit_at_least = _optional_int(
             payload.get("rows_before_limit_at_least")
         )
@@ -217,9 +243,17 @@ class TChouseCQueryExecutor(QueryExecutor):
         # limit came from the user or from a service safety bound. This layer
         # only detects an incomplete response payload.
         truncated = len(rows) < row_count
-        warnings = []
         if truncated:
-            warnings.append("返回结果可能被 LIMIT 或服务最大行数限制截断")
+            return _error_result(
+                started=started,
+                credential=credential,
+                query_id=query_id,
+                sql=sql,
+                message="数据库返回的结果不完整，拒绝将部分数据作为完整查询结果",
+                result_class=ResultClass.INCONCLUSIVE,
+                error_code="query_result_incomplete",
+                retryable=False,
+            )
 
         return QueryResult(
             status=Status.SUCCESS,
@@ -234,7 +268,7 @@ class TChouseCQueryExecutor(QueryExecutor):
             read_bytes=_optional_int(statistics.get("bytes_read")),
             truncated=truncated,
             execution_ms=_elapsed_ms(started),
-            quality_warnings=warnings,
+            quality_warnings=[],
         )
 
 
@@ -278,6 +312,7 @@ def execute_clickhouse_json(
     query_id: str,
     timeout_seconds: int,
     query_settings: dict[str, str] | None = None,
+    max_response_bytes: int = 64 * 1024 * 1024,
 ) -> dict[str, Any]:
     query = sql.strip().rstrip(";")
     if " format " not in f" {query.lower()} ":
@@ -316,7 +351,10 @@ def execute_clickhouse_json(
         },
     )
     with urlopen(request, timeout=timeout_seconds) as response:
-        body = response.read().decode("utf-8")
+        body_bytes = response.read(max_response_bytes + 1)
+        if len(body_bytes) > max_response_bytes:
+            raise QueryResponseTooLarge()
+        body = body_bytes.decode("utf-8")
     # Defense in depth for an older/proxied ClickHouse that ignores the Decimal
     # quoting setting. This preserves the JSON token text instead of first
     # rounding it through Python float. The server-side quote settings above are
@@ -325,7 +363,7 @@ def execute_clickhouse_json(
 
 
 def sanitize_clickhouse_error(exc: HTTPError, password: str) -> str:
-    body = exc.read().decode("utf-8", errors="replace")
+    body = exc.read(16 * 1024).decode("utf-8", errors="replace")
     if password:
         body = body.replace(password, "***")
     first_line = body.strip().splitlines()[0] if body.strip() else exc.reason

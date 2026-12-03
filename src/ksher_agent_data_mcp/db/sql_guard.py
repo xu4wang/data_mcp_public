@@ -134,8 +134,10 @@ class SqlGuard:
     ) -> SqlValidationResult:
         issues: list[ValidationIssue] = []
         service_ceiling = max_rows_ceiling or self.settings.max_rows
-        effective_max_rows = min(max_rows or service_ceiling, service_ceiling)
-        effective_default_rows = min(default_rows or self.settings.default_limit, effective_max_rows)
+        effective_max_rows = (
+            min(max_rows, service_ceiling) if max_rows and service_ceiling
+            else max_rows or service_ceiling
+        )
         datasource = datasource.lower()
         if datasource != self.datasource:
             issues.append(
@@ -303,9 +305,24 @@ class SqlGuard:
         if self.settings.require_partition_filter:
             issues.extend(self._partition_issues(expression, datasource, tables, table_metas))
 
-        normalized_sql, limit_was_injected, limit_was_capped, effective_limit = self._bounded_sql(
-            expression, effective_max_rows, effective_default_rows
-        )
+        if max_rows or max_rows_ceiling:
+            effective_default_rows = min(
+                default_rows or self.settings.default_limit, effective_max_rows
+            )
+            normalized_sql, limit_was_injected, limit_was_capped, effective_limit = self._bounded_sql(
+                expression, effective_max_rows, effective_default_rows
+            )
+        else:
+            normalized_sql = self._normalize_sql(expression)
+            limit_was_injected = limit_was_capped = False
+            root_limit = expression.args.get("limit")
+            limit_expression = root_limit.args.get("expression") if root_limit else None
+            effective_limit = (
+                int(limit_expression.this)
+                if isinstance(limit_expression, exp.Literal)
+                and not limit_expression.is_string and str(limit_expression.this).isdigit()
+                else None
+            )
         if limit_was_injected:
             issues.append(
                 ValidationIssue(

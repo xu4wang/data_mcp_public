@@ -142,6 +142,10 @@ Environment contract:
   `dual` is an explicit host opt-in: raw execution is refused and the isolated
   result model delivers results using the existing host protection contract.
   Failure never automatically switches between modes.
+  Single-mode query output is bounded by `DATA_MCP_SINGLE_RESULT_MAX_BYTES`
+  (default 262144 UTF-8 bytes of the serialized JSON text, positive integer).
+  Oversized results fail explicitly without any rows; aggregate in SQL, narrow
+  the query scope, or export instead. This does not change dual-mode delivery.
   Apply through per-bot `pluginRuntime.data-mcp.env.DATA_MCP_MODEL_MODE` and reload
   the session's MCP runtime while idle. Chat/tool arguments cannot change mode.
   Existing protected messages/caches are not exposed by this switch.

@@ -16,7 +16,7 @@ PRODUCTION_DEFAULT_ENV = {
     "METADATA_PROVIDER": "tchouse_c",
     "CREDENTIAL_PROVIDER": "tchouse_d",
     "QUERY_EXECUTOR": "tchouse_c_http",
-    "MAX_ROWS": "1000",
+    "MAX_ROWS": "0",
     "DEFAULT_LIMIT": "200",
     "QUERY_TIMEOUT_SECONDS": "60",
     "MAX_SQL_BYTES": "20000",

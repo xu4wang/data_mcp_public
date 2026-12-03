@@ -169,7 +169,7 @@ class DenyingTChouseCMetadataCatalog(TChouseCMetadataCatalog):
         return []
 
 
-def test_validate_select_injects_limit() -> None:
+def test_validate_select_preserves_complete_query() -> None:
     result = _guard().validate(
         _user(),
         "select dt, count(*) from dwd.dwd_payment_order_di where dt = '2026-08-03' group by dt",
@@ -177,8 +177,9 @@ def test_validate_select_injects_limit() -> None:
 
     assert result.status == Status.SUCCESS
     assert result.normalized_sql is not None
-    assert "LIMIT 100" in result.normalized_sql
-    assert any(issue.code == "limit_injected" for issue in result.issues)
+    assert "LIMIT" not in result.normalized_sql
+    assert result.effective_limit is None
+    assert not any(issue.code in {"limit_injected", "limit_capped"} for issue in result.issues)
 
 
 def test_validate_show_access_is_rejected_by_general_executor() -> None:
@@ -561,7 +562,7 @@ def test_show_create_user_is_rejected_by_general_executor() -> None:
         assert any(issue.code == "restricted_access_metadata" for issue in result.issues)
 
 
-def test_user_limit_is_capped_to_service_max_rows() -> None:
+def test_user_limit_is_not_capped_to_service_resource_ceiling() -> None:
     guard = SqlGuard(
         settings=Settings(REQUIRE_PARTITION_FILTER=False, DEFAULT_LIMIT=100, MAX_ROWS=1000),
         catalog=MemoryMetadataCatalog(),
@@ -573,9 +574,9 @@ def test_user_limit_is_capped_to_service_max_rows() -> None:
 
     assert result.status == Status.SUCCESS
     assert result.normalized_sql is not None
-    assert result.normalized_sql.endswith("LIMIT 1000")
-    assert result.effective_limit == 1000
-    assert any(issue.code == "limit_capped" for issue in result.issues)
+    assert result.normalized_sql.endswith("LIMIT 5000")
+    assert result.effective_limit == 5000
+    assert not any(issue.code == "limit_capped" for issue in result.issues)
 
 
 def test_caller_specific_limit_is_stricter_than_service_max_rows() -> None:
@@ -612,7 +613,7 @@ def test_explicit_service_ceiling_can_raise_only_the_internal_export_limit() -> 
     )
 
     assert normal.normalized_sql is not None
-    assert normal.normalized_sql.endswith("LIMIT 1000")
+    assert normal.normalized_sql.endswith("LIMIT 100001")
     assert export.normalized_sql is not None
     assert export.normalized_sql.endswith("LIMIT 100001")
 
@@ -724,7 +725,7 @@ def test_dynamic_catalog_uses_query_level_probe_for_union_all(monkeypatch) -> No
         "analytics.fx_order_detail_daily",
         "analytics.payment_order_daily",
     ]
-    assert any(issue.code == "limit_injected" for issue in result.issues)
+    assert not any(issue.code == "limit_injected" for issue in result.issues)
     assert len(seen_sql) == 1
     assert seen_sql[0].startswith("SELECT * FROM (SELECT ds, 'bill' AS metric")
     assert "UNION ALL SELECT ds, 'wd' AS metric" in seen_sql[0]

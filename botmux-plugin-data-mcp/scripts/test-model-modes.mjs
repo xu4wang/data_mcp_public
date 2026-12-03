@@ -12,7 +12,7 @@ import {canonicalContext} from './test-result-context-fixture.mjs';
 const root=mkdtempSync(join(tmpdir(),'data-mcp-model-modes-'));
 const pluginRoot=dirname(dirname(fileURLToPath(import.meta.url)));
 if (process.env.BOTMUX_FENCED_RUN !== '1') throw new Error('fenced_runtime_required');
-let runs=0,models=0;const requests=[];
+let runs=0,models=0;const requests=[];let runResult;
 const columns=[{name:'synthetic_value',type:'String'}];
 const row='PURE_SYNTHETIC_MODE_VALUE';
 const service=createServer((req,res)=>{let data='';req.on('data',b=>data+=b);req.on('end',()=>{
@@ -25,7 +25,7 @@ const service=createServer((req,res)=>{let data='';req.on('data',b=>data+=b);req
   }
   res.end(JSON.stringify({status:'success',query_plan_id:'qplan_modes',normalized_sql:body.sql,columns:['PRIVATE_DYNAMIC_ALIAS'],sample_rows:[{secret:row}],row_count:42,elapsed_ms:99}));return;
  }
- if(req.url==='/run'){runs++;res.end(JSON.stringify({status:'success',query_id:'q_modes',columns,rows:[{synthetic_value:row}],row_count:1,truncated:false,truncation_uncertain:false,result_context:canonicalContext(columns)}));return;}
+ if(req.url==='/run'){runs++;res.end(JSON.stringify(runResult??{status:'success',query_id:'q_modes',columns,rows:[{synthetic_value:row}],row_count:1,truncated:false,truncation_uncertain:false,result_context:canonicalContext(columns)}));return;}
  models++;res.writeHead(500);res.end(JSON.stringify({error:'unexpected_processing_request'}));
  });});
 await new Promise(r=>service.listen(0,'127.0.0.1',r));
@@ -40,6 +40,7 @@ function start(mode, extraEnv = {}){
  Object.assign(env, extraEnv);
  const child=spawn(process.execPath,[process.env.DATA_MCP_TEST_SERVER_ENTRY||join(pluginRoot,'dist/mcp/server.js')],{cwd:pluginRoot,env,stdio:['pipe','pipe','pipe']});children.push(child);
  let seq=0,buffer='',stderr='';const pending=new Map();child.stderr.on('data',b=>stderr+=b);
+ child.stdout.setEncoding('utf8');
  child.stdout.on('data',b=>{buffer+=b;for(;;){const i=buffer.indexOf('\n');if(i<0)break;const v=JSON.parse(buffer.slice(0,i));buffer=buffer.slice(i+1);pending.get(v.id)?.(v);pending.delete(v.id);}});
  const ended=new Promise(r=>child.once('close',code=>r({code,stderr})));
  return {async rpc(method,params={}){const id=++seq;const result=new Promise((r,j)=>{const timer=setTimeout(()=>j(new Error('synthetic_mode_rpc_timeout')),10000);pending.set(id,v=>{clearTimeout(timer);r(v);});});child.stdin.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n');return result;},async call(name,args={},identity=caller){return this.rpc('tools/call',{name,arguments:args,_meta:{botmuxTrustedCaller:identity}});},async close(){child.stdin.end();const exit=await ended;assert.equal(exit.code,0);for(const marker of [row,'PRIVATE_DB_ERROR','PRIVATE_DYNAMIC_ALIAS'])assert(!exit.stderr.includes(marker));}};
@@ -65,6 +66,33 @@ try{
   const beforeUntrusted=runs;const denied=await p.call('run_query_for_user',{sql,query_plan_id:'qplan_modes'},{});assert(!JSON.stringify(denied).includes(row));assert.equal(runs,beforeUntrusted);
   await p.close();
  }
+ for(const mode of [undefined,'single']){
+  runResult={status:'success',rows:[{synthetic_value:'PRIVATE_LARGE_CANARY'+ '中'.repeat(100000)}],row_count:1,truncated:false};
+  const limited=start(mode);
+  const refused=await limited.call('run_query_for_user',{sql:'SELECT synthetic_value',query_plan_id:'qplan_modes'});
+  const failure=payload(refused);
+  assert.equal(failure.status,'error');assert.equal(failure.error_code,'single_model_result_too_large');
+  assert.deepEqual(failure.rows,[]);assert.equal(failure.row_count,0);assert.equal(failure.truncated,true);
+  assert(!JSON.stringify(refused).includes('PRIVATE_LARGE_CANARY'));assert(!JSON.stringify(refused).includes('中'.repeat(10)));
+  await limited.close();
+ }
+ runResult={status:'success',rows:[{synthetic_value:'多字节"\\\n'}],row_count:1,truncated:false};
+ const exactBytes=Buffer.byteLength(JSON.stringify(runResult,null,2),'utf8');
+ for(const [limit,accepted] of [[exactBytes,true],[exactBytes-1,false],[exactBytes+1,true]]){
+  const bounded=start('single',{DATA_MCP_SINGLE_RESULT_MAX_BYTES:String(limit)});
+  const output=payload(await bounded.call('run_query_for_user',{sql:'SELECT synthetic_value',query_plan_id:'qplan_modes'}));
+  if(accepted)assert.deepEqual(output,runResult);else assert.equal(output.error_code,'single_model_result_too_large');
+  await bounded.close();
+ }
+ for(const limit of ['0','-1','NaN','1.5','9007199254740992']){
+  const invalidLimit=start('single',{DATA_MCP_SINGLE_RESULT_MAX_BYTES:limit});const before=runs;
+  assert.equal(payload(await invalidLimit.call('run_query_for_user',{sql:'SELECT synthetic_value',query_plan_id:'qplan_modes'})).error_code,'single_model_result_byte_limit_invalid');
+  assert.equal(runs,before);await invalidLimit.close();
+ }
+ runResult={status:'success',rows:[{synthetic_value:'中'.repeat(100000)}],row_count:1,truncated:false};
+ const enlarged=start('single',{DATA_MCP_SINGLE_RESULT_MAX_BYTES:'400000'});
+ assert.deepEqual(payload(await enlarged.call('run_query_for_user',{sql:'SELECT synthetic_value',query_plan_id:'qplan_modes'})),runResult);await enlarged.close();
+ runResult=undefined;
  const p=start('dual');const names=(await p.rpc('tools/list')).result.tools.map(t=>t.name);assert(names.includes('deliver_query_result_for_user'));assert(names.includes('continue_query_result_for_user'));assert(names.includes('inspect_registered_resources_for_user'));
  assert.equal(payload(await p.call('data_mcp_identity_probe')).modelMode,'dual');
  const before=runs;const denied=await p.call('run_query_for_user',{sql:'SELECT synthetic_value FROM synthetic.events',query_plan_id:'qplan_modes'});assert(JSON.stringify(denied).includes('isolated_delivery_required'));assert.equal(runs,before);assert(!JSON.stringify(denied).includes(row));

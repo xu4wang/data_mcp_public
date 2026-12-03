@@ -29,7 +29,10 @@ class Settings(BaseSettings):
     )
     http_bind_tcp: bool = Field(default=False, alias="DATA_MCP_HTTP_BIND_TCP")
 
-    max_rows: int = Field(default=1000, alias="MAX_ROWS", ge=1)
+    max_rows: int = Field(default=0, alias="MAX_ROWS", ge=0)
+    query_max_response_bytes: int = Field(
+        default=64 * 1024 * 1024, alias="DATA_MCP_QUERY_MAX_RESPONSE_BYTES", ge=1
+    )
     default_limit: int = Field(default=200, alias="DEFAULT_LIMIT", ge=1)
     query_timeout_seconds: int = Field(default=60, alias="QUERY_TIMEOUT_SECONDS", ge=1)
     query_max_concurrency: int = Field(default=4, alias="QUERY_MAX_CONCURRENCY", ge=1)
