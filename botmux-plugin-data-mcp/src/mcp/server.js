@@ -2,6 +2,7 @@ import { privateToolForCurrentCall, runPrivateToolCall, cancelPrivateToolCall } 
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { receiptOnlyEnabled, receiptOnlyToolResult } from './receipt-only-egress.js';
 import { userFailureMarkdown } from './user-failure-delivery.js';
+import { prepareQueryExcelExport } from './query-excel-export.js';
 import { resultExternalToolPolicy } from './external-tool-policy.js';
 import {storageFailureCode} from './storage-outcome.js';
 import {followupProcessingFailure} from './followup-processing-failure.js';
@@ -628,6 +629,7 @@ function explicitServiceEndpoint(kind, runtimeConfig) {
 }
 
 function servicePath(kind) {
+  if (kind === 'export') return '/agent/export-query-excel-file';
   if (kind === 'validate') return '/agent/validate-sql';
   if (kind === 'run') return '/agent/run-query';
   if (kind === 'refreshSnapshot') return '/agent/refresh-metadata-snapshot';
@@ -1662,6 +1664,8 @@ async function callDataMcpService(kind, caller, args, runtimeConfig) {
       ? { repair_chain_id: args.repair_chain_id.trim() }
       : {}),
     ...(kind !== 'validate' ? { query_plan_id: args.query_plan_id.trim() } : {}),
+    ...(kind === 'export' && args.filename !== undefined ? { filename: args.filename } : {}),
+    ...(kind === 'export' && args.expected_source_version !== undefined ? { expected_source_version: args.expected_source_version } : {}),
   };
   let response;
   try {
@@ -1797,6 +1801,18 @@ async function handleToolCall(request) {
   }
 
   const name = request.params?.name;
+  if (name === 'export_query_to_excel_file') {
+    const args = argsFrom(request);
+    const result = await prepareQueryExcelExport({ caller, args,
+      sessionId: trustedQueryPlanContext()?.id,
+      pluginHome: nonBlankProcessEnv('BOTMUX_PLUGIN_HOME'),
+      exportRoot: runtimeConfig.value('DATA_MCP_EXPORT_OUTBOX_DIR'),
+      protectedDelivery: modelEgressContext.getStore()?.protected === true,
+      execute: () => callDataMcpService('export', caller, args, runtimeConfig),
+    });
+    ok(request.id, result);
+    return;
+  }
   if (name === 'inspect_registered_resources_for_user') {
     if (modelMode !== 'dual' || Object.keys(argsFrom(request)).length) {
       ok(request.id, jsonTool({status:'unavailable',error_code:'invalid_resource_inspection_request'}));
@@ -2044,6 +2060,15 @@ function toolSchemas() {
         required: ['sql', 'query_plan_id'],
         additionalProperties: false,
       },
+    },
+    {
+      name: 'export_query_to_excel_file',
+      description: 'Export approved SQL directly to Excel via the existing service and trusted host delivery. Validate first and pass the exact SQL and query_plan_id. No rows or sample rows enter model context. The host receipt contains only delivered/deliveryId/fileCount/messageIds, not row counts: say 行数见文件卡片 and never invent statistics. Files above 8MiB fail; narrow or split the query and validate each part. Pending/unknown delivery must not be automatically repeated.',
+      inputSchema: { type: 'object', properties: {
+        sql: { type: 'string' }, datasource: { type: 'string', enum: datasourceIds, default: defaultDatasource },
+        query_plan_id: { type: 'string' }, filename: { type: 'string', maxLength: 180 },
+        expected_source_version: { type: 'string', minLength: 1, maxLength: 256 },
+      }, required: ['sql', 'query_plan_id'], additionalProperties: false },
     },
     {
       name: 'deliver_query_result_for_user',

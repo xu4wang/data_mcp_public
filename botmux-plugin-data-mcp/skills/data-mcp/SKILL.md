@@ -144,13 +144,15 @@ When the user describes a metric, topic, or business object instead of a table:
      successful delivery: query `botmux_result_delivery_status` using its plugin
      ID and delivery ID. Pending/unknown is not permission to resend;
    - when it is absent, this Bot is explicitly configured for single-model
-     operation: use `run_query_for_user`; the calling model must create any
-     requested file with its own artifact skill/tool. In this mode query rows
-     enter the calling model context by design.
+     operation: use `run_query_for_user` for bounded analysis. For a complete
+     query-to-Excel export, prefer `export_query_to_excel_file` after validation;
+     the existing service generates the workbook and the host sends it directly
+     to the original conversation. Rows do not enter model context on that path.
 7. Pass the same byte-exact SQL string to validate and run. Use trimming only to
    reject blank input; do not normalize or reformat SQL between the two calls.
 8. Keep SQL validation, account mapping, query execution limits, and audit on
-   the Data MCP service side. Final artifact generation does not belong there.
+   the Data MCP service side. Reuse its existing Excel export for raw query
+   exports; custom analytical artifacts remain model work.
 9. Use the default `execution_mode=single` for normal work. Use `compare` only
    for an explicit before/after comparison that needs the exact same validated
    SQL twice; never attempt a third run or ask for a caller-defined run count.
@@ -175,6 +177,15 @@ When the user names a table directly:
    preview query merely because an export was requested.
 
 ## Result artifacts
+
+For a direct Excel export, pass byte-exact validated SQL and `query_plan_id` to
+`export_query_to_excel_file` in either mode. The host receipt includes only
+`delivered`, `deliveryId`, `fileCount`, `messageIds`; it has no row count or file
+statistics. Reply “行数见文件卡片”, never infer missing numbers. Do not fetch rows
+just to restate counts. More than 8MiB cannot be delivered through this host
+path: narrow the scope or validate separate batches, never quietly truncate.
+On delivery failure/unknown, check the original conversation before submitting
+a new plan; do not automatically repeat execution or delivery.
 
 1. Single-model mode returns the validated query result to the calling model.
    Dual-model mode gives the same returned rows and trusted query context to
