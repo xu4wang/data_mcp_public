@@ -27,8 +27,8 @@ SESSION_ID = "session_example"
 HUMAN_AUDIT_CONTEXT = {"sender_type": "user", "session_id": SESSION_ID}
 
 
-def test_export_default_row_limit_is_one_hundred_thousand() -> None:
-    assert Settings().export_max_rows == 100_000
+def test_export_default_row_limit_is_one_million() -> None:
+    assert Settings().export_max_rows == 1_000_000
 
 
 def test_export_default_file_limit_is_one_gibibyte() -> None:
@@ -729,7 +729,8 @@ def test_export_allows_exact_configured_limit_and_probes_one_extra_row(
     assert seen["result_max_rows"] == 100_001
 
 
-def test_export_without_limit_can_return_more_than_default_query_rows(tmp_path: Path) -> None:
+@pytest.mark.parametrize("capacity", [100_000, None])
+def test_export_without_limit_can_return_more_than_default_query_rows(tmp_path: Path, capacity) -> None:
     class RowsExecutor:
         sql = ""
         max_rows = None
@@ -753,7 +754,7 @@ def test_export_without_limit_can_return_more_than_default_query_rows(tmp_path: 
         METADATA_PROVIDER="memory",
         CREDENTIAL_MEMORY_FILE=Path("examples/credentials.example.json"),
         REQUIRE_PARTITION_FILTER=False,
-        DATA_MCP_EXPORT_MAX_ROWS=100_000,
+        **({"DATA_MCP_EXPORT_MAX_ROWS": capacity} if capacity is not None else {}),
         DATA_MCP_EXPORT_OUTBOX_DIR=tmp_path,
     )
     executor = RowsExecutor()
@@ -777,8 +778,8 @@ def test_export_without_limit_can_return_more_than_default_query_rows(tmp_path: 
 
     assert result["status"] == Status.SUCCESS
     assert result["file"]["row_count"] == 1001
-    assert executor.sql.endswith("LIMIT 100001")
-    assert executor.max_rows == 100_001
+    assert executor.sql.endswith(f"LIMIT {settings.export_max_rows + 1}")
+    assert executor.max_rows == settings.export_max_rows + 1
 
 
 def test_export_preserves_user_top_n_limit(tmp_path: Path) -> None:

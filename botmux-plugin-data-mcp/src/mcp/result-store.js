@@ -33,9 +33,9 @@ function matchesRevision(record, expected) {
 }
 const DEFAULT_IDLE_TTL_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_ABSOLUTE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-const DEFAULT_MAX_RESULT_BYTES = 5 * 1024 * 1024;
-const DEFAULT_MAX_TOTAL_BYTES = 50 * 1024 * 1024;
-const DEFAULT_MAX_OWNER_BYTES = 10 * 1024 * 1024;
+const DEFAULT_MAX_RESULT_BYTES = 32 * 1024 * 1024;
+const DEFAULT_MAX_TOTAL_BYTES = 320 * 1024 * 1024;
+const DEFAULT_MAX_OWNER_BYTES = 64 * 1024 * 1024;
 
 function positiveInteger(value, fallback) {
   const parsed = Number(value);

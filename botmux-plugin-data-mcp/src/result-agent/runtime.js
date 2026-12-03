@@ -10,7 +10,7 @@ import { runNativeResultTask } from './native-cli.js';
 import { combineNativeTiming } from './native-timing.js';
 import { createTokenBudgetMemo } from './token-budget-memo.js';
 const OUTPUTS=new Set(['analysis','excel','pdf','chart','document']);
-const MAX_MODEL_PAYLOAD_BYTES=5*1024*1024;
+const MAX_MODEL_PAYLOAD_BYTES=40*1024*1024;
 const DEFAULT_MODEL_MAX_ATTEMPTS=2;
 const DEFAULT_MODEL_RETRY_BASE_DELAY_MS=250;
 const PROMPT_TEMPLATE_VERSION='result-agent-native-cli-v1';
@@ -454,7 +454,7 @@ export async function runInternalResultAgent(options) {
       let result;
       try{result=await run({});}
       catch(first){
-        if(first.message!=='result_agent_context_budget_exceeded' || first.resultAgentAudit?.hostToolEffectsPossible)throw first;
+        if(!['result_agent_context_budget_exceeded','result_agent_payload_too_large'].includes(first.message) || first.resultAgentAudit?.hostToolEffectsPossible)throw first;
         let chunks;
         try{
         const settings=chunkConfig(options.runtimeConfig);

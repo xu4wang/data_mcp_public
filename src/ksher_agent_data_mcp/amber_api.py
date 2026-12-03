@@ -94,6 +94,13 @@ class AmberRuntime:
                 audit_context=audit_context,
                 query_plan_id=query_plan_id,
             )
+            if claims.channel.endswith(".trial"):
+                result = {
+                    **result,
+                    "preview_only": True,
+                    "preview_max_rows": self.settings.amber_trial_max_rows,
+                    "preview_notice": f"仅预览前 {self.settings.amber_trial_max_rows} 行，不代表全量",
+                }
             self.state.finish(
                 audit_id,
                 status=_result_status(result, "error"),

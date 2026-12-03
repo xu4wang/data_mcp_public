@@ -212,6 +212,11 @@ Environment contract:
 - `DATA_MCP_RESULT_MAX_BYTES` / `DATA_MCP_RESULT_MAX_OWNER_BYTES` /
   `DATA_MCP_RESULT_MAX_TOTAL_BYTES`
   - Optional positive byte quotas for one result, one owner, and the store.
+    Defaults: 32MiB per stored result, 64MiB per owner and 320MiB total.
+    Native model/provider and IPC envelopes allow 40MiB, including protocol
+    overhead; large IPC input still uses the existing anonymous-file transfer.
+    Token/context or native request capacity failure uses the existing chunk
+    analysis before external tool effects; unprocessable chunks fail explicitly.
 
 The service runner passes only an allowlisted non-sensitive environment to the
 Python API. The API loads private configuration directly from the host-only file

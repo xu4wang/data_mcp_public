@@ -16,7 +16,7 @@ import { claudeLaunch, attachClaudeProtocol, handleClaudeMcp } from './claude-cl
 import { handleClaudeInference } from './claude-provider.js';
 
 const active = new Set();
-const MAX_REQUEST = 5 * 1024 * 1024;
+const MAX_REQUEST = 40 * 1024 * 1024;
 const MAX_TEXT = 50_000;
 // Keep the caller's temporary test fences across both process boundaries;
 // never carry the session identity, real HOME or credentials into the task.
@@ -129,7 +129,7 @@ async function runNativeResultTaskImpl(options,lifetime) {
       }
       let length = 0; const chunks = [];
       req.on('error', () => {});
-      req.on('data', chunk => { length += chunk.length; if (length > MAX_REQUEST) { res.writeHead(413); res.end(); req.destroy(); } else chunks.push(chunk); });
+      req.on('data', chunk => { length += chunk.length; if (length > MAX_REQUEST) { failTurn(new Error('result_agent_context_budget_exceeded')); res.writeHead(413); res.end(); req.destroy(); } else chunks.push(chunk); });
       req.on('end', async () => {
         if (length > MAX_REQUEST || res.destroyed || stopped) return;
         try {
@@ -151,7 +151,7 @@ async function runNativeResultTaskImpl(options,lifetime) {
     let bytes = 0; const chunks = [];
     req.on('data', data => {
       bytes += data.length;
-      if (bytes > MAX_REQUEST) { res.writeHead(413); res.end(); req.destroy(); }
+      if (bytes > MAX_REQUEST) { failTurn(new Error('result_agent_context_budget_exceeded')); res.writeHead(413); res.end(); req.destroy(); }
       else chunks.push(data);
     });
     req.on('error', () => {});
