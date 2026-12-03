@@ -42,8 +42,12 @@ def test_clickhouse_returns_all_rows_or_no_rows(monkeypatch, ceiling, expected_s
     result = TChouseCQueryExecutor(Settings(MAX_ROWS=ceiling)).run(credential, "SELECT value FROM fixture", 10)
     assert result.status == expected_status
     assert result.rows == (rows if expected_status == Status.SUCCESS else [])
-    assert observed["query_settings"]["result_overflow_mode"] == "throw"
-    assert observed["query_settings"]["max_result_rows"] == str(ceiling)
+    if ceiling:
+        assert observed["query_settings"]["result_overflow_mode"] == "throw"
+        assert observed["query_settings"]["max_result_rows"] == str(ceiling)
+    else:
+        assert "result_overflow_mode" not in observed["query_settings"]
+        assert "max_result_rows" not in observed["query_settings"]
 
 
 class PagedResults:

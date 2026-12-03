@@ -48,7 +48,7 @@ def test_clickhouse_transport_ignores_service_side_read_and_memory_limits(
         def __exit__(self, exc_type, exc, traceback):
             return False
 
-        def read(self) -> bytes:
+        def read(self, size=-1) -> bytes:
             return b'{"data": [], "rows": 0}'
 
     def fake_urlopen(request, timeout):
@@ -92,7 +92,7 @@ def test_clickhouse_transport_preserves_decimal_and_large_integer_tokens(
         def __exit__(self, exc_type, exc, traceback):
             return False
 
-        def read(self) -> bytes:
+        def read(self, size=-1) -> bytes:
             return (
                 b'{"meta":['
                 b'{"name":"amount","type":"Decimal(38,2)"},'
@@ -131,7 +131,7 @@ def test_clickhouse_transport_defensively_preserves_unquoted_decimal(monkeypatch
         def __exit__(self, exc_type, exc, traceback):
             return False
 
-        def read(self) -> bytes:
+        def read(self, size=-1) -> bytes:
             return b'{"data":[{"amount":9007199254740993.01}],"rows":1}'
 
     monkeypatch.setattr(query_executor, "urlopen", lambda request, timeout: FakeResponse())
@@ -153,7 +153,7 @@ def test_tchouse_executor_keeps_exact_values_in_query_result(monkeypatch) -> Non
         def __exit__(self, exc_type, exc, traceback):
             return False
 
-        def read(self) -> bytes:
+        def read(self, size=-1) -> bytes:
             return (
                 b'{"meta":['
                 b'{"name":"amount","type":"Decimal(38,2)"},'
@@ -179,7 +179,7 @@ def test_tchouse_executor_keeps_exact_values_in_query_result(monkeypatch) -> Non
 def test_tchouse_c_executor_converts_json_response(monkeypatch) -> None:
     seen_settings = {}
 
-    def fake_execute_clickhouse_json(target, sql, query_id, timeout_seconds, query_settings=None):
+    def fake_execute_clickhouse_json(target, sql, query_id, timeout_seconds, query_settings=None, **kwargs):
         seen_settings.update(query_settings or {})
         return {
             "meta": [
@@ -215,7 +215,7 @@ def test_tchouse_c_executor_converts_json_response(monkeypatch) -> None:
 def test_tchouse_c_executor_uses_per_call_export_row_limit(monkeypatch) -> None:
     seen_settings = {}
 
-    def fake_execute_clickhouse_json(target, sql, query_id, timeout_seconds, query_settings=None):
+    def fake_execute_clickhouse_json(target, sql, query_id, timeout_seconds, query_settings=None, **kwargs):
         seen_settings.update(query_settings or {})
         return {
             "meta": [{"name": "number", "type": "UInt64"}],
@@ -247,7 +247,7 @@ def test_tchouse_c_executor_exposes_limit_metadata_without_interpreting_sql_poli
     returned_rows: int,
     rows_before_limit: int,
 ) -> None:
-    def fake_execute_clickhouse_json(target, sql, query_id, timeout_seconds, query_settings=None):
+    def fake_execute_clickhouse_json(target, sql, query_id, timeout_seconds, query_settings=None, **kwargs):
         return {
             "meta": [{"name": "number", "type": "UInt64"}],
             "data": [{"number": 1}] * returned_rows,
@@ -269,7 +269,7 @@ def test_tchouse_c_executor_exposes_limit_metadata_without_interpreting_sql_poli
 def test_tchouse_c_executor_detects_incomplete_payload_from_reported_row_count(
     monkeypatch,
 ) -> None:
-    def fake_execute_clickhouse_json(target, sql, query_id, timeout_seconds, query_settings=None):
+    def fake_execute_clickhouse_json(target, sql, query_id, timeout_seconds, query_settings=None, **kwargs):
         return {
             "meta": [{"name": "number", "type": "UInt64"}],
             "data": [{"number": 1}],
@@ -312,7 +312,7 @@ def test_tchouse_c_executor_returns_structured_error(monkeypatch) -> None:
 
 
 def test_tchouse_c_sql_error_is_classified_for_repair(monkeypatch) -> None:
-    def fake_execute_clickhouse_json(target, sql, query_id, timeout_seconds, query_settings=None):
+    def fake_execute_clickhouse_json(target, sql, query_id, timeout_seconds, query_settings=None, **kwargs):
         raise HTTPError(
             url="http://clickhouse/",
             code=500,
@@ -364,6 +364,7 @@ def test_tchouse_c_resource_limit_errors_are_inconclusive_and_not_repairable(
             query_id,
             timeout_seconds,
             query_settings=None,
+            max_response_bytes=None,
             *,
             _error_name=error_name,
         ):

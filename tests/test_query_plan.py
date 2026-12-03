@@ -70,6 +70,7 @@ def test_transient_execution_failure_releases_only_its_attempt(monkeypatch, code
 @pytest.mark.parametrize("result_class,code", [
     ("ck_query_error", "query_failed"), ("policy_error", "permission_denied"),
     ("inconclusive", "query_result_row_limit_exceeded"),
+    ("inconclusive", "query_result_byte_limit_exceeded"),
     ("inconclusive", "query_execution_failed"), ("ck_query_error", "query_timeout"),
 ])
 def test_sql_permission_and_unknown_failures_still_consume(monkeypatch, result_class, code):

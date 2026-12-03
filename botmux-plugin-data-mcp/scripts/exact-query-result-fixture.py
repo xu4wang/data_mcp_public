@@ -30,7 +30,7 @@ class FakeResponse:
     def __exit__(self, exc_type, exc, traceback):
         return False
 
-    def read(self) -> bytes:
+    def read(self, size=-1) -> bytes:
         return (
             b'{"meta":['
             b'{"name":"amount","type":"Decimal(38,2)"},'

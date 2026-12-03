@@ -17,9 +17,12 @@ PROD_SETTINGS = {
 
 
 def test_query_row_capacity_allows_explicit_unlimited_mode() -> None:
+    assert Settings().max_rows == 0
     assert Settings(MAX_ROWS=0).max_rows == 0
     with pytest.raises(ValueError):
         Settings(MAX_ROWS=-1)
+    with pytest.raises(ValueError):
+        Settings(DATA_MCP_QUERY_MAX_RESPONSE_BYTES=0)
 
 
 def test_settings_do_not_read_dotenv_file(tmp_path, monkeypatch) -> None:
