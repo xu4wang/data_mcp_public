@@ -829,10 +829,11 @@ def test_export_preserves_user_top_n_limit(tmp_path: Path) -> None:
     assert "不能用于全量汇总" in result["user_limit_notice"]
 
 
-def test_export_rejects_one_row_over_configured_limit_before_truncation(monkeypatch) -> None:
+@pytest.mark.parametrize("capacity", [100_000, 1_000_000])
+def test_export_rejects_one_row_over_configured_limit_before_truncation(monkeypatch, capacity) -> None:
     service = DataMcpService(
         build_container(
-            Settings(METADATA_PROVIDER="memory", DATA_MCP_EXPORT_MAX_ROWS=100_000)
+            Settings(METADATA_PROVIDER="memory", DATA_MCP_EXPORT_MAX_ROWS=capacity)
         )
     )
     seen = {}
@@ -846,7 +847,7 @@ def test_export_rejects_one_row_over_configured_limit_before_truncation(monkeypa
             "sql": "SELECT number FROM numbers(100001) LIMIT 100001",
             "columns": [{"name": "number", "type": "UInt64"}],
             "rows": [{"number": 1}],
-            "row_count": 100_001,
+            "row_count": capacity + 1,
             "truncated": True,
             "tables": [],
         }
@@ -866,14 +867,14 @@ def test_export_rejects_one_row_over_configured_limit_before_truncation(monkeypa
             session_id=SESSION_ID,
             lark_app_id=APP_ID,
         ),
-        max_export_rows=200_000,
+        max_export_rows=capacity * 2,
         audit_context=HUMAN_AUDIT_CONTEXT,
     )
 
     assert result["status"] == Status.VALIDATION_ERROR
     assert result["issues"][0]["code"] == "export_row_limit_exceeded"
-    assert "100000" in result["message"]
-    assert seen["result_max_rows"] == 100_001
+    assert str(capacity) in result["message"]
+    assert seen["result_max_rows"] == capacity + 1
 
 
 def test_export_rejects_incomplete_query_result(monkeypatch, tmp_path: Path) -> None:

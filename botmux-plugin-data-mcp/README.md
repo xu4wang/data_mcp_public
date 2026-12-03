@@ -2,6 +2,8 @@
 
 Botmux plugin for identity-bound Data MCP access.
 
+单/双模型均可使用 `export_query_to_excel_file` 复用服务端 Excel 导出并由宿主直接投递，不返回数据行；配置、8MiB 文件容量与回执边界见 [插件直出 Excel](../docs/plugin-excel-export.md)。
+
 当前部署、Python 依赖、参数文件、按 Bot 切换与宿主前置条件见
 [双模型部署与更新说明](../docs/dual-model-deployment.md)。
 

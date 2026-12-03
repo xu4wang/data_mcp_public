@@ -288,7 +288,7 @@ const singleTools = (await singlePlugin.listTools()).result?.tools?.map(tool => 
 if (singleTools.includes('deliver_query_result_for_user')
   || singleTools.includes('continue_query_result_for_user')
   || !singleTools.includes('run_query_for_user')
-  || singleTools.includes('export_query_to_excel_file')) {
+  || !singleTools.includes('export_query_to_excel_file')) {
   throw new Error('single-model tool registration is incorrect');
 }
 const singleValidation = await singlePlugin.call('validate_sql_for_user', {
