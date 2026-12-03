@@ -18,9 +18,6 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 
-MAX_AMBER_SERVICE_CALLS = 80
-
-
 class AmberAuthError(ValueError):
     pass
 
@@ -169,7 +166,6 @@ class AmberTokenVerifier:
         call_count = _required_int(payload, "call_count")
         if (
             call_count < 1
-            or call_count > MAX_AMBER_SERVICE_CALLS
             or call_index < 1
             or call_index > call_count
         ):
