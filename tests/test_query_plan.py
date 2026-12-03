@@ -47,6 +47,97 @@ def build_service() -> DataMcpService:
     )
 
 
+@pytest.mark.parametrize("code", ["query_timeout", "datasource_unreachable", "query_concurrency_limit", "tc_call_timeout"])
+def test_transient_execution_failure_releases_only_its_attempt(monkeypatch, code):
+    service = build_service()
+    plan_id = issue_baseline_plan(service)
+    calls = []
+
+    def execute(*args, **kwargs):
+        calls.append(True)
+        if len(calls) == 1:
+            return {"status": Status.ERROR, "result_class": "inconclusive", "error_code": code}
+        return {"status": Status.SUCCESS, "result_class": "success", "columns": [], "rows": []}
+
+    monkeypatch.setattr(service, "_execute_sql_for_user", execute)
+    assert run_with_plan(service, plan_id)["status"] == Status.ERROR
+    assert service.query_plans._plans[plan_id].runs_used == 0
+    assert run_with_plan(service, plan_id)["status"] == Status.SUCCESS
+    assert_plan_error(run_with_plan(service, plan_id), "query_plan_already_consumed")
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("result_class,code", [
+    ("ck_query_error", "query_failed"), ("policy_error", "permission_denied"),
+    ("inconclusive", "query_result_row_limit_exceeded"),
+    ("inconclusive", "query_execution_failed"), ("ck_query_error", "query_timeout"),
+])
+def test_sql_permission_and_unknown_failures_still_consume(monkeypatch, result_class, code):
+    service = build_service()
+    plan_id = issue_baseline_plan(service)
+    monkeypatch.setattr(service, "_execute_sql_for_user", lambda *args, **kwargs: {
+        "status": Status.ERROR, "result_class": result_class, "error_code": code, "retryable": True,
+    })
+    assert run_with_plan(service, plan_id)["status"] == Status.ERROR
+    assert_plan_error(run_with_plan(service, plan_id), "query_plan_already_consumed")
+
+
+def test_attempt_settlement_is_idempotent_and_cannot_revive_expired_plan():
+    now = [0.0]
+    store = QueryPlanStore(ttl_seconds=300, clock=lambda: now[0])
+    plan_id = store.issue(UNION_ID, SQL, DATASOURCE, session_id=SESSION_ID, lark_app_id=APP_ID)
+    binding = dict(session_id=SESSION_ID, union_id=UNION_ID, sql=SQL, datasource=DATASOURCE, lark_app_id=APP_ID)
+    ok, _, first = store.consume_for_run(plan_id, **binding)
+    assert ok and first is not None
+    assert store.settle_run(plan_id, first, retryable_failure=True)
+    assert not store.settle_run(plan_id, first, retryable_failure=True)
+    now[0] = 299
+    ok, _, second = store.consume_for_run(plan_id, **binding)
+    assert ok and second is not None
+    assert not store.settle_run(plan_id, first, retryable_failure=True)
+    assert store._plans[plan_id].runs_used == 1
+    now[0] = 301
+    assert not store.settle_run(plan_id, second, retryable_failure=True)
+    assert store.consume_for_run(plan_id, **binding)[1] == "query_plan_not_found_or_expired"
+
+
+def test_compare_refund_does_not_release_other_concurrent_attempt():
+    store = QueryPlanStore()
+    plan_id = store.issue(UNION_ID, SQL, DATASOURCE, session_id=SESSION_ID, lark_app_id=APP_ID, execution_mode="compare")
+    binding = dict(session_id=SESSION_ID, union_id=UNION_ID, sql=SQL, datasource=DATASOURCE, lark_app_id=APP_ID)
+    first = store.consume_for_run(plan_id, **binding)[2]
+    second = store.consume_for_run(plan_id, **binding)[2]
+    assert first and second
+    assert not store.consume_for_run(plan_id, **binding)[0]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        refunded = list(pool.map(lambda _: store.settle_run(plan_id, first, retryable_failure=True), range(8)))
+    assert sum(refunded) == 1
+    assert store.consume_for_run(plan_id, **binding)[0]
+    assert not store.consume_for_run(plan_id, **binding)[0]
+    assert not store.settle_run(plan_id, second, retryable_failure=False)
+    assert not store.settle_run(plan_id, second, retryable_failure=True)
+
+
+def test_refunded_plan_keeps_original_identity_sql_and_deadline(monkeypatch):
+    service = build_service()
+    now = [0.0]
+    service.query_plans = QueryPlanStore(ttl_seconds=300, clock=lambda: now[0])
+    plan_id = issue_baseline_plan(service)
+    calls = []
+
+    def fail(*args, **kwargs):
+        calls.append(True)
+        return {"status": Status.ERROR, "result_class": "inconclusive", "error_code": "query_timeout"}
+
+    monkeypatch.setattr(service, "_execute_sql_for_user", fail)
+    assert run_with_plan(service, plan_id)["status"] == Status.ERROR
+    assert_plan_error(run_with_plan(service, plan_id, sql="SELECT  1"), "query_plan_sql_mismatch")
+    assert_plan_error(run_with_plan(service, plan_id, union_id="on_other"), "query_plan_identity_mismatch")
+    now[0] = 301
+    assert_plan_error(run_with_plan(service, plan_id), "query_plan_not_found_or_expired")
+    assert len(calls) == 1
+
+
 def issue_baseline_plan(
     service: DataMcpService,
     *,

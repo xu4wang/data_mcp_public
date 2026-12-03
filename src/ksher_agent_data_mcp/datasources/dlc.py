@@ -729,7 +729,7 @@ class DlcQueryExecutor(QueryExecutor):
         while time.monotonic() < deadline:
             page = self.client.call(
                 "DescribeTaskResult",
-                {"TaskId": task_id, "NextToken": next_token, "MaxResults": min(1000, limit + 1)},
+                {"TaskId": task_id, "NextToken": next_token, "MaxResults": min(1000, limit + 1) if limit else 1000},
                 timeout=min(max(deadline - time.monotonic(), 1), 90),
             )
             result_info = page.get("TaskInfo") or {}
@@ -753,10 +753,10 @@ class DlcQueryExecutor(QueryExecutor):
                         for index, column in enumerate(columns)
                     }
                 )
-                if len(rows) > limit:
+                if limit and len(rows) > limit:
                     break
             next_token = str(result_info.get("NextToken") or "")
-            if len(rows) > limit or not next_token:
+            if (limit and len(rows) > limit) or not next_token:
                 break
         else:
             self._cancel_task(task_id)
@@ -769,8 +769,13 @@ class DlcQueryExecutor(QueryExecutor):
                 failure_action="DescribeTaskResult",
             )
 
-        truncated = len(rows) > limit or bool(next_token)
-        bounded_rows = rows[:limit]
+        if limit and (len(rows) > limit or next_token):
+            return _dlc_error(
+                task_id, sql, started, "query_result_row_limit_exceeded",
+                ResultClass.INCONCLUSIVE, failure_action="DescribeTaskResult",
+            )
+        truncated = bool(next_token)
+        bounded_rows = rows
         return QueryResult(
             status=Status.SUCCESS,
             query_id=task_id,
@@ -1036,6 +1041,8 @@ def _diagnose_dlc_failure(code: str, task_error: str | None) -> dict[str, str | 
 
 
 def _safe_dlc_error(code: str) -> str:
+    if code == "query_result_row_limit_exceeded":
+        return "查询结果超过服务行数容量，请在 SQL 中汇总或使用导出；未返回部分数据"
     if "Permission" in code or code.startswith("Unauthorized"):
         return "当前 CAM/DLC 身份缺少所需的数据或计算引擎权限"
     return f"DLC 查询失败（{code}）"

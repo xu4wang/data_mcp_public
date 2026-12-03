@@ -687,6 +687,19 @@ class DataMcpService:
             audit_context,
             plan_run.repair_chain_id,
         )
+        retryable_codes = {
+            "query_timeout", "datasource_unreachable", "query_concurrency_limit",
+            "tc_call_timeout", "signer_unreachable", "credential_resolution_timeout",
+        }
+        retryable_failure = (
+            response.get("status") != Status.SUCCESS
+            and response.get("result_class") == "inconclusive"
+            and (response.get("error_code") in retryable_codes
+                 or response.get("error_name") == "TIMEOUT_EXCEEDED")
+        )
+        self.query_plans.settle_run(
+            query_plan_id, plan_run, retryable_failure=retryable_failure
+        )
         response = self._attach_repair_chain(response, plan_run.repair_chain_id)
         if response.get("status") == Status.SUCCESS.value:
             response["result_context"] = attach_returned_columns(

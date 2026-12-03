@@ -16,6 +16,12 @@ PROD_SETTINGS = {
 }
 
 
+def test_query_row_capacity_allows_explicit_unlimited_mode() -> None:
+    assert Settings(MAX_ROWS=0).max_rows == 0
+    with pytest.raises(ValueError):
+        Settings(MAX_ROWS=-1)
+
+
 def test_settings_do_not_read_dotenv_file(tmp_path, monkeypatch) -> None:
     (tmp_path / ".env").write_text("TCHOUSE_D_USERNAME=from_dotenv\n", encoding="utf-8")
     monkeypatch.chdir(tmp_path)
@@ -122,8 +128,8 @@ def test_compare_query_plan_ttl_has_independent_server_side_cap() -> None:
         Settings(DATA_MCP_QUERY_PLAN_COMPARE_TTL_SECONDS=901)
 
 
-def test_single_query_plan_ttl_defaults_to_ten_minutes_and_is_bounded() -> None:
-    assert Settings().query_plan_ttl_seconds == 600
+def test_single_query_plan_ttl_defaults_to_five_minutes_and_is_bounded() -> None:
+    assert Settings().query_plan_ttl_seconds == 300
     assert Settings(DATA_MCP_QUERY_PLAN_TTL_SECONDS=300).query_plan_ttl_seconds == 300
 
     with pytest.raises(ValueError):

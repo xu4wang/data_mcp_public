@@ -176,16 +176,16 @@ def test_validated_plan_returns_canonical_result_context() -> None:
 @pytest.mark.parametrize(
     ("sql", "expected_injected", "expected_capped", "expected_limit"),
     [
-        ("SELECT 1", True, False, "LIMIT 200"),
+        ("SELECT 1", False, False, None),
         ("SELECT 1 LIMIT 50", False, False, "LIMIT 50"),
-        ("SELECT 1 LIMIT 5000", False, True, "LIMIT 1000"),
+        ("SELECT 1 LIMIT 5000", False, False, "LIMIT 5000"),
     ],
 )
 def test_run_query_reports_limit_policy_flags(
     sql: str,
     expected_injected: bool,
     expected_capped: bool,
-    expected_limit: str,
+    expected_limit: str | None,
 ) -> None:
     service = DataMcpService(
         build_container(
@@ -210,8 +210,13 @@ def test_run_query_reports_limit_policy_flags(
     assert result["status"] == Status.SUCCESS
     assert result["limit_injected"] is expected_injected
     assert result["limit_capped"] is expected_capped
-    assert result["effective_limit"] == int(expected_limit.removeprefix("LIMIT "))
-    assert expected_limit in result["sql"]
+    assert result["effective_limit"] == (
+        int(expected_limit.removeprefix("LIMIT ")) if expected_limit else None
+    )
+    if expected_limit:
+        assert expected_limit in result["sql"]
+    else:
+        assert "LIMIT" not in result["sql"]
 
 
 @pytest.mark.parametrize(
@@ -263,13 +268,14 @@ def test_run_query_fails_closed_when_limit_metadata_cannot_prove_completeness(
 
     monkeypatch.setattr(service.container.executor, "run", fake_run)
     sql = "SELECT 1"
+    bounded_context = {**HUMAN_AUDIT_CONTEXT, "query_max_rows": "200"}
     result = service.run_query_for_user(
         request_user_union_id="on_example_user",
         request_user_open_id="ou_example_user",
         request_lark_app_id=APP_ID,
         sql=sql,
         query_plan_id=issue_plan(service, sql),
-        audit_context=HUMAN_AUDIT_CONTEXT,
+        audit_context=bounded_context,
     )
 
     assert result["effective_limit"] == 200
@@ -344,7 +350,7 @@ def test_run_query_preserves_user_top_n_semantics(
     assert select_event.detail["user_limit_notice"] == result["user_limit_notice"]
 
 
-def test_run_query_marks_user_limit_capped_by_service_as_truncated(monkeypatch) -> None:
+def test_run_query_preserves_user_limit_above_old_service_ceiling(monkeypatch) -> None:
     service = DataMcpService(
         build_container(
             Settings(
@@ -377,13 +383,13 @@ def test_run_query_marks_user_limit_capped_by_service_as_truncated(monkeypatch) 
         audit_context=HUMAN_AUDIT_CONTEXT,
     )
 
-    assert result["effective_limit"] == 1000
+    assert result["effective_limit"] == 5000
     assert result["limit_injected"] is False
-    assert result["limit_capped"] is True
-    assert result["truncated"] is True
+    assert result["limit_capped"] is False
+    assert result["truncated"] is False
     assert result["truncation_uncertain"] is False
     assert result["user_limit_reached"] is False
-    assert "上限 1000 行" in result["limit_notice"]
+    assert result["limit_notice"] is None
 
 
 def test_amber_trial_caps_user_limit_and_marks_service_truncation(monkeypatch) -> None:

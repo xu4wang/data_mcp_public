@@ -10,9 +10,9 @@ import threading
 import time
 from collections.abc import Callable
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
-QUERY_PLAN_TTL_SECONDS = 10 * 60
+QUERY_PLAN_TTL_SECONDS = 5 * 60
 QUERY_PLAN_TTL_MAX_SECONDS = 15 * 60
 QUERY_PLAN_COMPARE_TTL_MAX_SECONDS = 15 * 60
 REPAIR_CHAIN_TTL_SECONDS = 5 * 60
@@ -39,6 +39,7 @@ class QueryPlan:
     result_context: dict[str, object]
     repair_chain_id: str | None = None
     runs_used: int = 0
+    refundable_runs: set[str] = field(default_factory=set)
 
 
 @dataclass(frozen=True)
@@ -48,6 +49,7 @@ class QueryPlanRun:
     run_index: int
     max_runs: int
     result_context: dict[str, object]
+    reservation_id: str
 
 
 class QueryPlanStore:
@@ -182,6 +184,8 @@ class QueryPlanStore:
             if plan.task_id != task_id:
                 return False, "query_plan_task_mismatch", None
             plan.runs_used += 1
+            reservation_id = secrets.token_urlsafe(24)
+            plan.refundable_runs.add(reservation_id)
             return (
                 True,
                 "ok",
@@ -191,8 +195,20 @@ class QueryPlanStore:
                     run_index=plan.runs_used,
                     max_runs=plan.max_runs,
                     result_context=deepcopy(plan.result_context),
+                    reservation_id=reservation_id,
                 ),
             )
+
+    def settle_run(self, plan_id: str, run: QueryPlanRun, *, retryable_failure: bool) -> bool:
+        with self._lock:
+            self._purge_expired(self._clock())
+            plan = self._plans.get(plan_id)
+            if plan is None or run.reservation_id not in plan.refundable_runs:
+                return False
+            plan.refundable_runs.remove(run.reservation_id)
+            if retryable_failure:
+                plan.runs_used -= 1
+            return retryable_failure
 
     def consume_with_chain(
         self,

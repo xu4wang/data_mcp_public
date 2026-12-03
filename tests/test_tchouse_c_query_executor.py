@@ -282,7 +282,9 @@ def test_tchouse_c_executor_detects_incomplete_payload_from_reported_row_count(
         _credential(), "SELECT number FROM numbers(2) LIMIT 2", 30
     )
 
-    assert result.truncated is True
+    assert result.status == Status.ERROR
+    assert result.error_code == "query_result_incomplete"
+    assert result.rows == []
 
 
 def test_tchouse_c_executor_rejects_other_datasource() -> None:
