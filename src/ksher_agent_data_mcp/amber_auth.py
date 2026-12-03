@@ -164,7 +164,11 @@ class AmberTokenVerifier:
         jti = _required_string(payload, "jti", maximum=128)
         call_index = _required_int(payload, "call_index")
         call_count = _required_int(payload, "call_count")
-        if call_count < 1 or call_count > 20 or call_index < 1 or call_index > call_count:
+        if (
+            call_count < 1
+            or call_index < 1
+            or call_index > call_count
+        ):
             raise AmberAuthError("invalid_call_claims")
         current = int(time.time()) if now is None else now
         if issued_at > current + self.clock_skew_seconds:

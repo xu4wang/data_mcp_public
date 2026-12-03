@@ -53,6 +53,21 @@ def test_verifier_accepts_pinned_eddsa_token_and_required_claims(tmp_path) -> No
 
 
 @pytest.mark.parametrize(
+    ("call_count", "call_index"),
+    [(80, 1), (80, 21), (80, 80), (81, 81), (500, 500), (1001, 1001)],
+)
+def test_verifier_accepts_issuer_call_budget(tmp_path, call_count, call_index) -> None:
+    private_key, kid, verifier = build_verifier(tmp_path)
+
+    claims = verifier.verify(
+        sign_token(private_key, kid, overrides={"call_count": call_count, "call_index": call_index})
+    )
+
+    assert claims.call_count == call_count
+    assert claims.call_index == call_index
+
+
+@pytest.mark.parametrize(
     ("overrides", "header_overrides", "error"),
     [
         ({"iss": "other"}, None, "invalid_token_audience_or_issuer"),
@@ -60,7 +75,13 @@ def test_verifier_accepts_pinned_eddsa_token_and_required_claims(tmp_path) -> No
         ({"sub": "ou_not_union"}, None, "invalid_claim_sub"),
         ({"channel": "unknown"}, None, "invalid_claim_channel"),
         ({"call_index": 2, "call_count": 1}, None, "invalid_call_claims"),
-        ({"call_count": 21}, None, "invalid_call_claims"),
+        ({"call_count": 0}, None, "invalid_call_claims"),
+        ({"call_count": -1}, None, "invalid_call_claims"),
+        ({"call_count": True}, None, "invalid_claim_call_count"),
+        ({"call_count": 80.0}, None, "invalid_claim_call_count"),
+        ({"call_count": "80"}, None, "invalid_claim_call_count"),
+        ({"call_count": 80, "call_index": 0}, None, "invalid_call_claims"),
+        ({"call_count": 80, "call_index": 81}, None, "invalid_call_claims"),
         (None, {"alg": "none"}, "invalid_token_header"),
         (None, {"kid": "unknown"}, "unknown_amber_key"),
     ],
